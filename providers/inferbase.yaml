@@ -1,0 +1,26 @@
+# Inferbase (https://inferbase.ai)
+# Free Plan ($0/mo, no card required) covers models with output price <= $2.00/1M.
+# Daily limit: $0.50 of model token usage and 100 managed requests.
+id: inferbase
+name: Inferbase
+base_url: https://api.inferbase.ai/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule:
+  type: allowlist
+  value:
+    - deepseek-v3
+    - deepseek-v3:fp4
+    - deepseek-r1-0528
+    - deepseek-v4-flash
+    - meta-llama-3-1-8b-instruct
+    - meta-llama-3-3-70b-instruct
+    - qwen2-5-72b-instruct
+    - qwen3-32b
+    - qwen3-8-flash
+    - qwen3-5-27b
+key_env: INFERBASE_API_KEY
+signup_url: https://inferbase.ai
+limits:
+  requests_per_day: 100

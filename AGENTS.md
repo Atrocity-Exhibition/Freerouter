@@ -98,6 +98,22 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
     `key_env: ELECTRONHUB_API_KEY`.
   - `bazaarlink.yaml` — free models use the `:free` suffix;
     `key_env: BAZAARLINK_API_KEY`.
+  - `openrouter.yaml` — free models use the `:free` suffix;
+    `key_env: OPENROUTER_API_KEY`.
+  - `gemini.yaml` — Google Gemini via OpenAI-compatible endpoint;
+    `key_env: GEMINI_API_KEY`.
+  - `nvidia.yaml` — NVIDIA NIM serverless models;
+    `key_env: NVIDIA_API_KEY`.
+  - `groq.yaml` — Groq open models free tier;
+    `key_env: GROQ_API_KEY`.
+  - `mistral.yaml` — Mistral AI experimentation tier;
+    `key_env: MISTRAL_API_KEY`.
+  - `zai.yaml` — Zhipu GLM-4-Flash free tier;
+    `key_env: ZAI_API_KEY`.
+  - `agnes.yaml` — Agnes AI flash models (`agnes-` prefix);
+    `key_env: AGNES_API_KEY`.
+  - `inferbase.yaml` — Inferbase managed models under $2.00/1M output tokens;
+    `key_env: INFERBASE_API_KEY`.
 
 ## Provider caveats
 
@@ -111,6 +127,15 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 - **Electron Hub:** free models (`:free`) use Neutrinos instead of credits. Free
   tier accounts receive 10 Neutrinos daily (resets at 21:00 UTC), costing 1-2
   Neutrinos per request. No credit card required.
+- **OpenRouter:** 20 requests/minute limit on free tier models.
+- **Gemini:** 15 RPM / 1,500 RPD for Flash models; 2 RPM for Pro models. Free tier
+  prompts/responses may be logged and used by Google for training. No card required.
+- **NVIDIA NIM:** 1,000 free trial credits given upon email signup (expandable to 5,000).
+- **Groq:** Free tier with 30 RPM, 1,000 RPD. No card required.
+- **Mistral AI:** Experimentation tier allows 1 request/second on open models.
+- **Z.ai:** `glm-4-flash` is completely free ($0/1M tokens).
+- **Inferbase:** Free plan ($0/mo, no card required) allows 100 managed requests/day
+  and $0.50 of model token usage/day on models costing $\le \$2.00/1\text{M}$ output tokens.
 
 ## Sync, cache, cooldowns
 

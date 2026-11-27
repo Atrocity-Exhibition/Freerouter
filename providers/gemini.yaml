@@ -1,0 +1,21 @@
+# Google Gemini API via Google AI Studio OpenAI-compatible endpoint
+# Free tier requires no payment card. Inputs/outputs may be used by Google for model training.
+id: gemini
+name: Google Gemini
+base_url: https://generativelanguage.googleapis.com/v1beta/openai
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule:
+  type: allowlist
+  value:
+    - gemini-2.5-flash
+    - gemini-2.5-flash-lite
+    - gemini-2.0-flash
+    - gemini-1.5-flash
+    - gemini-1.5-pro
+key_env: GEMINI_API_KEY
+signup_url: https://aistudio.google.com
+limits:
+  requests_per_minute: 15
+  requests_per_day: 1500

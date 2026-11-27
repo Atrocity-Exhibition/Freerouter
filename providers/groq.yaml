@@ -1,0 +1,22 @@
+# Groq (https://groq.com)
+# Free tier on open models, no credit card required.
+id: groq
+name: Groq
+base_url: https://api.groq.com/openai/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule:
+  type: allowlist
+  value:
+    - llama-3.3-70b-versatile
+    - llama-3.1-8b-instant
+    - llama-guard-3-8b
+    - qwen-2.5-coder-32b
+    - deepseek-r1-distill-llama-70b
+    - gemma2-9b-it
+key_env: GROQ_API_KEY
+signup_url: https://console.groq.com/keys
+limits:
+  requests_per_minute: 30
+  requests_per_day: 1000

@@ -1,0 +1,14 @@
+# Z.ai / Zhipu AI (https://z.ai)
+# GLM-4-Flash is free ($0/1M prompt and completion tokens).
+id: zai
+name: Z.ai
+base_url: https://api.z.ai/api/paas/v4
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule:
+  type: allowlist
+  value:
+    - glm-4-flash
+key_env: ZAI_API_KEY
+signup_url: https://z.ai

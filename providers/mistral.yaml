@@ -1,0 +1,22 @@
+# Mistral AI (https://mistral.ai)
+# Experimentation tier provides rate-limited free API access to open models.
+id: mistral
+name: Mistral AI
+base_url: https://api.mistral.ai/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule:
+  type: allowlist
+  value:
+    - mistral-small-latest
+    - codestral-latest
+    - open-mistral-nemo
+    - open-mistral-7b
+    - open-mixtral-8x7b
+    - open-mixtral-8x22b
+    - pixtral-12b
+key_env: MISTRAL_API_KEY
+signup_url: https://console.mistral.ai
+limits:
+  requests_per_minute: 60

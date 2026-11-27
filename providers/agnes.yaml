@@ -1,0 +1,13 @@
+# Agnes AI (https://agnes-ai.com)
+# Flash models starting with agnes-
+id: agnes
+name: Agnes AI
+base_url: https://apihub.agnes-ai.com/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule:
+  type: prefix
+  value: "agnes-"
+key_env: AGNES_API_KEY
+signup_url: https://agnes-ai.com

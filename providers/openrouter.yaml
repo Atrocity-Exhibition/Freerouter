@@ -1,0 +1,13 @@
+# OpenRouter (https://openrouter.ai)
+# Free models use the `:free` suffix. 20 requests/minute on the free tier.
+id: openrouter
+name: OpenRouter
+base_url: https://openrouter.ai/api/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule: { type: suffix, value: ":free" }
+key_env: OPENROUTER_API_KEY
+signup_url: https://openrouter.ai/keys
+limits:
+  requests_per_minute: 20

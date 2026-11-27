@@ -1,0 +1,20 @@
+# NVIDIA NIM (https://build.nvidia.com)
+# Grants 1,000 free trial credits upon email signup (expandable to 5,000 credits).
+id: nvidia
+name: NVIDIA NIM
+base_url: https://integrate.api.nvidia.com/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule:
+  type: allowlist
+  value:
+    - nvidia/nemotron-3.5-lightning-30b-a3b
+    - moonshotai/kimi-k3.1-pro
+    - z-ai/glm-5.3-flash
+    - google/gemma-3-12b-it
+    - mistralai/mistral-large-4-1t-a52b
+key_env: NVIDIA_API_KEY
+signup_url: https://build.nvidia.com
+limits:
+  requests_per_minute: 40

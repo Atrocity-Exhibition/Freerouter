@@ -23,12 +23,35 @@ describe("shipped providers", () => {
 
     expect(warnings).toEqual([]);
     expect(providers.map((provider) => provider.id)).toEqual([
+      "agnes",
       "apinex",
       "bazaarlink",
       "blaze",
       "electronhub",
+      "gemini",
+      "groq",
+      "inferbase",
+      "mistral",
+      "nvidia",
+      "openrouter",
       "unorouter",
+      "zai",
     ]);
+    expect(providers.find((provider) => provider.id === "agnes")?.free_rule).toEqual({
+      type: "prefix",
+      value: "agnes-",
+    });
+    expect(providers.find((provider) => provider.id === "openrouter")?.free_rule).toEqual({
+      type: "suffix",
+      value: ":free",
+    });
+    expect(providers.find((provider) => provider.id === "gemini")?.free_rule.type).toBe(
+      "allowlist",
+    );
+    expect(providers.find((provider) => provider.id === "groq")?.free_rule.type).toBe("allowlist");
+    expect(providers.find((provider) => provider.id === "inferbase")?.free_rule.type).toBe(
+      "allowlist",
+    );
     expect(providers.find((provider) => provider.id === "apinex")?.free_rule).toEqual({
       type: "prefix",
       value: "free/",
