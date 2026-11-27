@@ -1,0 +1,11 @@
+# Electron Hub (https://electronhub.ai)
+# 10 free Neutrino requests/day resetting at 21:00 UTC (1-2 Neutrinos per request).
+id: electronhub
+name: Electron Hub
+base_url: https://api.electronhub.ai/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule: { type: suffix, value: ":free" }
+key_env: ELECTRONHUB_API_KEY
+signup_url: https://app.electronhub.ai/

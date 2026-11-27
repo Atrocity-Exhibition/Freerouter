@@ -94,6 +94,8 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
     `key_env: APINEX_API_KEY`.
   - `blaze.yaml` — free models use the `free/` prefix;
     `key_env: BLAZE_API_KEY`.
+  - `electronhub.yaml` — free models use the `:free` suffix;
+    `key_env: ELECTRONHUB_API_KEY`.
 
 ## Provider caveats
 
@@ -104,6 +106,9 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   The `free/` models are not unconditionally free for new accounts.
 - **BlazeAPI:** 450,000 tokens/day on `free/` models at 10 requests/minute.
   Requires email verification upon signup. No credit card required.
+- **Electron Hub:** free models (`:free`) use Neutrinos instead of credits. Free
+  tier accounts receive 10 Neutrinos daily (resets at 21:00 UTC), costing 1-2
+  Neutrinos per request. No credit card required.
 
 ## Sync, cache, cooldowns
 
