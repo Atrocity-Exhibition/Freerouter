@@ -1,0 +1,11 @@
+# BazaarLink (https://bazaarlink.ai)
+# Dedicated free models (:free suffix) and auto:free smart routing.
+id: bazaarlink
+name: BazaarLink
+base_url: https://api.bazaarlink.ai/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule: { type: suffix, value: ":free" }
+key_env: BAZAARLINK_API_KEY
+signup_url: https://bazaarlink.ai/keys

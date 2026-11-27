@@ -96,6 +96,8 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
     `key_env: BLAZE_API_KEY`.
   - `electronhub.yaml` — free models use the `:free` suffix;
     `key_env: ELECTRONHUB_API_KEY`.
+  - `bazaarlink.yaml` — free models use the `:free` suffix;
+    `key_env: BAZAARLINK_API_KEY`.
 
 ## Provider caveats
 
