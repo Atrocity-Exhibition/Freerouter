@@ -33,6 +33,8 @@ const providerBase: Omit<Provider, "base_url"> = {
 
 const AUTH = { authorization: "Bearer fr_test_token" };
 
+const PROVIDER_KEYS = new Map([["mock", "provider-secret"]]);
+
 beforeEach(() => {
   db = openDatabase(":memory:");
   upsertModels(
@@ -44,11 +46,9 @@ beforeEach(() => {
     ],
     "2026-01-01T00:00:00.000Z",
   );
-  process.env.MOCK_KEY = "provider-secret";
 });
 
 afterEach(async () => {
-  delete process.env.MOCK_KEY;
   db.close();
   await server?.close();
   server = undefined;
@@ -58,11 +58,16 @@ function providerFor(baseUrl: string): Provider {
   return { ...providerBase, base_url: `${baseUrl}/v1` };
 }
 
-function appFor(baseUrl: string, overrides: Partial<Config> = {}) {
+function appFor(
+  baseUrl: string,
+  overrides: Partial<Config> = {},
+  providerKeys: Map<string, string> = PROVIDER_KEYS,
+) {
   return createGatewayApp({
     config: { ...config, ...overrides },
     providers: [providerFor(baseUrl)],
     db,
+    providerKeys,
   });
 }
 
@@ -256,8 +261,7 @@ describe("gateway", () => {
   });
 
   it("returns 424 when the provider key is missing", async () => {
-    delete process.env.MOCK_KEY;
-    const app = appFor("http://127.0.0.1:1");
+    const app = appFor("http://127.0.0.1:1", {}, new Map<string, string>());
     const response = await app.request("http://localhost/v1/chat/completions", {
       method: "POST",
       headers: { ...AUTH, "content-type": "application/json" },

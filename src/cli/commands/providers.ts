@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
+import { resolveProviderKeys } from "../../keys/store";
 import { loadProviders } from "../../registry/load";
 import { openDatabase } from "../../store/db";
 
@@ -10,6 +11,7 @@ export function providersCommand(): Command {
     .action(async (options: { json?: boolean }) => {
       await loadConfig();
       const { providers, warnings } = await loadProviders();
+      const resolved = await resolveProviderKeys(providers, { allowPrompt: !options.json });
 
       const db = openDatabase();
       let lastSyncByProvider: Map<string, string>;
@@ -32,7 +34,8 @@ export function providersCommand(): Command {
         base_url: provider.base_url,
         signup_url: provider.signup_url ?? null,
         key_env: provider.key_env ?? null,
-        key_present: provider.key_env ? Boolean(process.env[provider.key_env]) : false,
+        key_present: resolved.has(provider.id),
+        key_source: resolved.get(provider.id)?.source ?? null,
         last_sync: lastSyncByProvider.get(provider.id) ?? null,
       }));
 
@@ -51,9 +54,12 @@ export function providersCommand(): Command {
       }
 
       for (const provider of output) {
-        const key = provider.key_env
-          ? `key=${provider.key_present ? "env" : "missing"}`
-          : "key=not-required";
+        const entry = resolved.get(provider.id);
+        const key = entry
+          ? `key=${entry.source}`
+          : provider.key_env
+            ? "key=missing"
+            : "key=not-required";
         const sync = provider.last_sync ? `last_sync=${provider.last_sync}` : "last_sync=never";
         const signup = provider.signup_url ? `signup=${provider.signup_url}` : "";
         console.log([provider.id, provider.name, key, sync, signup].filter(Boolean).join("  "));

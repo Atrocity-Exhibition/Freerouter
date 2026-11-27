@@ -16,6 +16,7 @@ export interface GatewayContext {
   config: Config;
   providers: Provider[];
   db: DatabaseSync;
+  providerKeys: Map<string, string>;
 }
 
 export interface StartGatewayOptions extends GatewayContext {
@@ -92,9 +93,11 @@ export function createGatewayApp(context: GatewayContext): Hono {
     }
 
     const { provider, model } = resolved.value;
-    const apiKey = provider.key_env ? process.env[provider.key_env] : undefined;
+    const apiKey = context.providerKeys.get(provider.id);
     if (!apiKey) {
-      const hint = provider.key_env ? ` Set ${provider.key_env}.` : " Set a provider key.";
+      const hint = provider.key_env
+        ? ` Set ${provider.key_env} or run \`freerouter key set ${provider.id}\`.`
+        : ` Run \`freerouter key set ${provider.id}\`.`;
       return openAiError(
         c,
         424,

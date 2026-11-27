@@ -1,6 +1,7 @@
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
 import { startGateway } from "../../gateway/server";
+import { resolveProviderKeys } from "../../keys/store";
 import { loadProviders } from "../../registry/load";
 import { openDatabase } from "../../store/db";
 import { listModels } from "../../store/models";
@@ -37,11 +38,16 @@ export function startCommand(): Command {
         console.warn(`warning: ${warning}`);
       }
 
+      const resolved = await resolveProviderKeys(providers);
+      const providerKeys = new Map(
+        [...resolved].map(([providerId, entry]) => [providerId, entry.key]),
+      );
+
       const db = openDatabase();
       if (listModels(db).length === 0) {
         console.log("Cache is empty; syncing providers...");
         for (const provider of providers) {
-          const apiKey = provider.key_env ? process.env[provider.key_env] : undefined;
+          const apiKey = providerKeys.get(provider.id);
           const result = await syncProvider(db, provider, { apiKey });
           if (result.ok) {
             console.log(
@@ -63,6 +69,7 @@ export function startCommand(): Command {
         config: { ...config, port, bind },
         providers,
         db,
+        providerKeys,
         port,
         hostname: bind,
         onListening: (info) => {

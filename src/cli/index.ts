@@ -3,6 +3,7 @@ import { FreerouterError } from "../util/errors";
 import { VERSION } from "../version";
 import { envCommand } from "./commands/env";
 import { initCommand } from "./commands/init";
+import { keyCommand } from "./commands/key";
 import { modelsCommand } from "./commands/models";
 import { providersCommand } from "./commands/providers";
 import { startCommand } from "./commands/start";
@@ -19,6 +20,7 @@ export async function main(argv: string[] = process.argv): Promise<void> {
     .exitOverride();
 
   program.addCommand(initCommand());
+  program.addCommand(keyCommand());
   program.addCommand(providersCommand());
   program.addCommand(syncCommand());
   program.addCommand(modelsCommand());

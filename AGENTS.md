@@ -2,12 +2,13 @@
 
 ## Status
 
-Gateway MVP (M2). Implemented: `init`, `providers`, `sync`, `models`, `start`,
-`env`, `use`, `test`, provider schema/override, SQLite cache, the gateway routes
-`/health`, `/v1/models`, `/v1/chat/completions`, and tests. Not implemented yet:
-key storage, fallback/cooldowns, `chain`, `status`, `token rotate`, embeddings.
-Keys come only from `key_env`. Do not claim unimplemented features work. If code
-and this file disagree, trust the code and update this file.
+Gateway MVP + key storage (M3). Implemented: `init`, `providers`, `sync`,
+`models`, `start`, `env`, `use`, `test`, `key set|rm|list`, provider
+schema/override, SQLite cache, OS-keychain/encrypted key storage, the gateway
+routes `/health`, `/v1/models`, `/v1/chat/completions`, and tests. Not
+implemented yet: fallback/cooldowns, `chain`, `status`, `token rotate`,
+embeddings. Do not claim unimplemented features work. If code and this file
+disagree, trust the code and update this file.
 
 ## What FreeRouter is
 
@@ -24,6 +25,10 @@ non-OpenAI providers, and no dashboard.
 - All state lives under `~/.freerouter/`: `config.yaml`, `providers/`,
   `keys.enc`, `cache.db`, `logs/`. Never commit keys or user data; never write
   keys to config or logs; mask keys to the last four characters.
+- Provider keys live in the OS keychain when available, otherwise in
+  `keys.enc` encrypted with scrypt + AES-256-GCM. `keys.enc` is mode `0600`.
+  `FREEROUTER_PASSPHRASE` supports non-interactive use; `FREEROUTER_KEY_STORE=file`
+  forces the encrypted file.
 - Never log prompts or responses, only metadata.
 - Every list command supports `--json`.
 - Exit codes: `0` success, `1` general error, `2` bad arguments, `3` missing
@@ -35,7 +40,8 @@ Node.js 24+ (dev machine is on 26), pnpm, ESM, TypeScript strict.
 
 - CLI: commander
 - Server: Hono + `@hono/node-server`
-- Validation: zod; YAML: `yaml`; prompts: `@clack/prompts` (not wired yet)
+- Validation: zod; YAML: `yaml`; prompts: `@clack/prompts`
+- Keychain: `@napi-rs/keyring` (prebuilt native)
 - SQLite: `node:sqlite` (no native dependency)
 - Build: tsup; test: vitest; lint/format: Biome
 
@@ -45,6 +51,8 @@ Commands:
 pnpm dev init             # run the CLI from source; do not use `pnpm dev -- ...`
 pnpm dev start            # foreground gateway
 pnpm dev env              # base URL + gateway token
+pnpm dev key set <provider>
+pnpm dev key list
 pnpm dev use <provider/model>
 pnpm dev test <provider/model>
 pnpm build                # dist/cli.js
@@ -64,6 +72,7 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 - `src/registry/` — provider schema, loader, free rules, provider auth
 - `src/sync/` — fetch/normalize provider models
 - `src/store/` — `node:sqlite` DB, migrations, model queries
+- `src/keys/` — keychain/encrypted-file storage, passphrase prompts, resolution
 - `src/gateway/` — Hono app, auth, model resolution, chat forwarding
 - `providers/` — shipped provider YAML at package root (not `src/providers/`)
 - `test/` — fixtures, mock upstream, unit + integration tests
@@ -86,8 +95,9 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 - SQLite `cache.db` tables: `models`, `cooldowns`, `usage`.
 - A model missing from a resync is marked inactive, never deleted. This keeps
   favorites and chains intact through temporary provider outages.
-- M2 still reads provider keys only from `key_env`; keychain/`keys.enc` is not
-  implemented yet.
+- M3 reads provider keys from `key_env` first, then the OS keychain or
+  `keys.enc`. `providers` reports `env`, `keychain`, `file`, or `missing`.
+- `gateway start` preloads keys once; per-request gateway code never prompts.
 - Planned cooldown behavior (not implemented yet):
   - `429`: honor `Retry-After`, else 60s.
   - `5xx`/timeout: retry once on the same model, then fall back; 30s cooldown.
@@ -96,6 +106,21 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   - `400`/`404` for the model: fall back; mark the model inactive until the next
     sync.
 - Request timeout is 60s to first byte, configurable.
+
+## Key storage
+
+- `key set` prompts with hidden input; `key list` masks to `****` plus the last
+  four characters; `key rm` removes the stored entry.
+- OS keychain: `@napi-rs/keyring` (macOS Keychain, Windows Credential Manager,
+  Linux Secret Service). Linux requires Secret Service; if unavailable, fall
+  back to `keys.enc` (no kernel keyutils, so keys persist).
+- `keys.enc`: versioned JSON, scrypt (N=16384, r=8, p=1) + AES-256-GCM, mode
+  `0600`. Passphrase is prompted when creating/reading; set
+  `FREEROUTER_PASSPHRASE` for non-interactive or `--json` use. One passphrase
+  protects the whole file, not one per provider.
+- `key set` unlocks/creates the file before asking for the API key, so a wrong
+  passphrase fails before the secret is typed. The decryption error includes the
+  command to move a stale file aside.
 
 ## Routing and streaming
 
@@ -137,11 +162,10 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 Implemented: `init` (safe to re-run), `providers`, `sync [provider]`, `models`
 (`--provider`, `--search`, `--tools`, `--json`), `start` (`--port`, `--bind`),
 `env` (`--format openai|json`), `use <provider/model>`, `test <provider/model>`
-(`--prompt`, `--json`).
+(`--prompt`, `--json`), `key set|rm|list` (`--json` on list).
 
-Planned: `key set|rm|list`, `chain set|show|clear`, `status`, `token rotate`,
-and guided setup with no arguments. `sync` exits non-zero if every provider
-fails.
+Planned: `chain set|show|clear`, `status`, `token rotate`, and guided setup with
+no arguments. `sync` exits non-zero if every provider fails.
 
 ## Testing
 
@@ -151,6 +175,9 @@ fails.
 - Gateway integration tests cover auth, model listing, aliases, non-streaming
   forwarding, incremental SSE, unknown models, missing keys, and upstream error
   pass-through.
+- Key tests cover encrypted-file round-trip, wrong-passphrase/tamper rejection,
+  file-backend set/read/delete, and masking. OS-keychain success is not
+  automated.
 - Tests set `FREEROUTER_HOME` to a temp dir; keep path resolution lazy so this
   works. The gateway tests use an in-memory SQLite database.
 - Real keys/providers are a small manual pass only.
@@ -163,6 +190,11 @@ fails.
   with a static import.
 - `pnpm exec biome` misresolves in this environment; use `pnpm check`,
   `pnpm format`, or `./node_modules/.bin/biome`.
+- `@napi-rs/keyring` is loaded with `createRequire(...)` because it is a native
+  optional-platform package; do not replace it with a static import. Linux
+  requires Secret Service, otherwise keys fall back to `keys.enc`.
+- When `keys.enc` exists, non-interactive/`--json` commands need
+  `FREEROUTER_PASSPHRASE`; an interactive prompt would corrupt JSON output.
 - Do not write `pnpm dev -- <command>`. This pnpm setup passes the literal `--`
   to tsx. Use `pnpm dev <command>`.
 

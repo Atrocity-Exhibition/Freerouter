@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { loadConfig } from "../../config/load";
 import { forwardChatCompletion, UpstreamTimeoutError } from "../../gateway/chat";
 import { resolveModel } from "../../gateway/resolve";
+import { resolveProviderKeys } from "../../keys/store";
 import { loadProviders } from "../../registry/load";
 import { openDatabase } from "../../store/db";
 import { errorMessage, FreerouterError, MissingKeyError } from "../../util/errors";
@@ -33,7 +34,8 @@ export function testCommand(): Command {
       }
 
       const { provider, model, canonical } = resolved.value;
-      const apiKey = provider.key_env ? process.env[provider.key_env] : undefined;
+      const keys = await resolveProviderKeys([provider], { allowPrompt: !options.json });
+      const apiKey = keys.get(provider.id)?.key;
       if (!apiKey) {
         throw new MissingKeyError(provider.id, provider.key_env);
       }

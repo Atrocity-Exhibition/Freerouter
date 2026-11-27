@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
+import { resolveProviderKeys } from "../../keys/store";
 import { loadProviders } from "../../registry/load";
 import { openDatabase } from "../../store/db";
 import { type SyncProviderResult, syncProvider } from "../../sync/sync-provider";
@@ -27,10 +28,11 @@ export function syncCommand(): Command {
       }
 
       const db = openDatabase();
+      const keys = await resolveProviderKeys(selected, { allowPrompt: !options.json });
       const results: SyncProviderResult[] = [];
       try {
         for (const provider of selected) {
-          const apiKey = provider.key_env ? process.env[provider.key_env] : undefined;
+          const apiKey = keys.get(provider.id)?.key;
           results.push(await syncProvider(db, provider, { apiKey }));
         }
       } finally {
