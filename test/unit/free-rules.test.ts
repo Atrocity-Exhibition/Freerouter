@@ -14,6 +14,13 @@ describe("isFreeModel", () => {
     expect(isFreeModel({ id: "model-c" }, rule)).toBe(false);
   });
 
+  it("matches ids by prefix", () => {
+    const rule = { type: "prefix" as const, value: "free/" };
+    expect(isFreeModel({ id: "free/glm-5.3" }, rule)).toBe(true);
+    expect(isFreeModel({ id: "paid/glm-5.3" }, rule)).toBe(false);
+    expect(isFreeModel({ id: "Free/glm-5.3" }, rule)).toBe(false);
+  });
+
   it("matches price_zero only when prompt and completion are both zero", () => {
     const rule = { type: "price_zero" as const };
     expect(

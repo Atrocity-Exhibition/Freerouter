@@ -84,11 +84,26 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   shipped files with the same `id`.
 - Required fields: `id`, `name`, `base_url`, `api_style`, `auth`, `free_rule`.
   Only `api_style: openai` is in scope for v1.
-- `free_rule` types: `suffix`, `price_zero` (prompt and completion prices both
-  `0`), `allowlist`.
+- `free_rule` types: `suffix`, `prefix`, `price_zero` (prompt and completion
+  prices both `0`), `allowlist`.
 - Malformed provider YAML is skipped with a warning, never crashes the gateway.
-- `providers/unorouter.yaml` is the first shipped provider; its `base_url` and
-  `signup_url` are confirmed. `key_env` is `UNOROUTER_API_KEY`.
+- Shipped providers:
+  - `unorouter.yaml` — free models use the `:free` suffix;
+    `key_env: UNOROUTER_API_KEY`.
+  - `apinex.yaml` — free models use the `free/` prefix;
+    `key_env: APINEX_API_KEY`.
+  - `blaze.yaml` — free models use the `free/` prefix;
+    `key_env: BLAZE_API_KEY`.
+
+## Provider caveats
+
+- **APInex:** model discovery works on a fresh account, but chat requests fail
+  until the account makes a one-time top-up of **$5 or more**. That unlocks
+  **25M free tokens daily for life**. Without it, APInex returns:
+  `Make a single top-up of $5 or more to unlock 25M free tokens daily for life.`
+  The `free/` models are not unconditionally free for new accounts.
+- **BlazeAPI:** 450,000 tokens/day on `free/` models at 10 requests/minute.
+  Requires email verification upon signup. No credit card required.
 
 ## Sync, cache, cooldowns
 
@@ -200,5 +215,4 @@ no arguments. `sync` exits non-zero if every provider fails.
 
 ## Open decisions
 
-- Additional v1 providers and their free-rule type.
 - Whether explicit-model requests should fall back by default (spec says no).

@@ -1,0 +1,10 @@
+id: apinex
+name: APInex
+base_url: https://api.apinex.bond/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+# APInex exposes free models with a "free/" ID prefix, not a ":free" suffix.
+free_rule: { type: prefix, value: "free/" }
+key_env: APINEX_API_KEY
+signup_url: https://apinex.bond/register

@@ -12,6 +12,8 @@ export function isFreeModel(model: FreeRuleModel, rule: FreeRule): boolean {
   switch (rule.type) {
     case "suffix":
       return model.id.endsWith(rule.value);
+    case "prefix":
+      return model.id.startsWith(rule.value);
     case "allowlist":
       return rule.value.includes(model.id);
     case "price_zero": {

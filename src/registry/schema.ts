@@ -7,6 +7,7 @@ export const authSchema = z.discriminatedUnion("type", [
 
 export const freeRuleSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("suffix"), value: z.string().min(1) }),
+  z.object({ type: z.literal("prefix"), value: z.string().min(1) }),
   z.object({ type: z.literal("price_zero") }),
   z.object({ type: z.literal("allowlist"), value: z.array(z.string().min(1)).min(1) }),
 ]);

@@ -1,0 +1,13 @@
+# BlazeAPI (https://blazeapi.org)
+# 450k tokens/day allowance on free models, 10 RPM. Email verification required, no card needed.
+id: blaze
+name: BlazeAPI
+base_url: https://api.blazeapi.org/paid/v1
+api_style: openai
+auth: { type: bearer }
+models_endpoint: /models
+free_rule: { type: prefix, value: "free/" }
+key_env: BLAZE_API_KEY
+signup_url: https://blazeapi.org/signup
+limits:
+  requests_per_minute: 10
