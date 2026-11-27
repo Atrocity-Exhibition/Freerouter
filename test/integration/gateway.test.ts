@@ -1,0 +1,300 @@
+import type { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { Config } from "../../src/config/schema";
+import { createGatewayApp } from "../../src/gateway/server";
+import type { Provider } from "../../src/registry/schema";
+import { openDatabase } from "../../src/store/db";
+import { upsertModels } from "../../src/store/models";
+import { type MockServer, startMockServer } from "../mock-upstream";
+
+let db: DatabaseSync;
+let server: MockServer | undefined;
+
+const config: Config = {
+  port: 8787,
+  bind: "127.0.0.1",
+  gateway_token: "fr_test_token",
+  chain: [],
+  sync_interval_hours: 6,
+  log_level: "info",
+  fallback: false,
+  request_timeout_ms: 1_000,
+};
+
+const providerBase: Omit<Provider, "base_url"> = {
+  id: "mock",
+  name: "Mock",
+  api_style: "openai",
+  auth: { type: "bearer" },
+  models_endpoint: "/models",
+  free_rule: { type: "suffix", value: ":free" },
+  key_env: "MOCK_KEY",
+};
+
+const AUTH = { authorization: "Bearer fr_test_token" };
+
+beforeEach(() => {
+  db = openDatabase(":memory:");
+  upsertModels(
+    db,
+    "mock",
+    [
+      { id: "chat:free", contextLength: 8_000, supportsTools: true },
+      { id: "with/slash:free", contextLength: null, supportsTools: null },
+    ],
+    "2026-01-01T00:00:00.000Z",
+  );
+  process.env.MOCK_KEY = "provider-secret";
+});
+
+afterEach(async () => {
+  delete process.env.MOCK_KEY;
+  db.close();
+  await server?.close();
+  server = undefined;
+});
+
+function providerFor(baseUrl: string): Provider {
+  return { ...providerBase, base_url: `${baseUrl}/v1` };
+}
+
+function appFor(baseUrl: string, overrides: Partial<Config> = {}) {
+  return createGatewayApp({
+    config: { ...config, ...overrides },
+    providers: [providerFor(baseUrl)],
+    db,
+  });
+}
+
+describe("gateway", () => {
+  it("serves /health without a token", async () => {
+    const app = appFor("http://127.0.0.1:1");
+    const response = await app.request("http://localhost/health");
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ status: "ok" });
+  });
+
+  it("rejects a bad token on /v1/models", async () => {
+    const app = appFor("http://127.0.0.1:1");
+    const response = await app.request("http://localhost/v1/models", {
+      headers: { authorization: "Bearer wrong" },
+    });
+
+    expect(response.status).toBe(401);
+    const body = (await response.json()) as {
+      error: { code: string };
+      freerouter: { code: string };
+    };
+    expect(body.error.code).toBe("invalid_gateway_token");
+    expect(body.freerouter.code).toBe("invalid_gateway_token");
+  });
+
+  it("lists cached free models and aliases", async () => {
+    const app = appFor("http://127.0.0.1:1", {
+      default_model: "mock/chat:free",
+      chain: ["mock/chat:free"],
+    });
+    const response = await app.request("http://localhost/v1/models", {
+      headers: AUTH,
+    });
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { data: { id: string }[] };
+    expect(body.data.map((model) => model.id)).toEqual([
+      "mock/chat:free",
+      "mock/with/slash:free",
+      "free/default",
+      "free/auto",
+    ]);
+  });
+
+  it("forwards a non-streaming chat completion", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chatcmpl-1",
+          object: "chat.completion",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "hello" },
+              finish_reason: "stop",
+            },
+          ],
+        }),
+      );
+    });
+
+    const app = appFor(server.url);
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/chat:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-freerouter-model")).toBe("mock/chat:free");
+    await expect(response.json()).resolves.toMatchObject({
+      choices: [{ message: { content: "hello" } }],
+    });
+
+    const upstream = server.requests[0];
+    expect(upstream?.headers.authorization).toBe("Bearer provider-secret");
+    expect(JSON.parse(upstream?.body ?? "{}").model).toBe("chat:free");
+  });
+
+  it("preserves slashes in the provider model id", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+    });
+
+    const app = appFor(server.url);
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/with/slash:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-freerouter-model")).toBe("mock/with/slash:free");
+    expect(JSON.parse(server.requests[0]?.body ?? "{}").model).toBe("with/slash:free");
+  });
+
+  it("resolves the free/default alias", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+    });
+
+    const app = appFor(server.url, { default_model: "mock/chat:free" });
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "free/default",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-freerouter-model")).toBe("mock/chat:free");
+    expect(JSON.parse(server.requests[0]?.body ?? "{}").model).toBe("chat:free");
+  });
+
+  it("streams upstream chunks instead of buffering them", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"first"}}]}\n\n');
+      setTimeout(() => {
+        res.write('data: {"choices":[{"delta":{"content":"second"}}]}\n\n');
+        res.end("data: [DONE]\n\n");
+      }, 300);
+    });
+
+    const app = appFor(server.url);
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/chat:free",
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    expect(response.headers.get("x-freerouter-model")).toBe("mock/chat:free");
+
+    const reader = response.body?.getReader();
+    expect(reader).toBeDefined();
+    if (!reader) {
+      return;
+    }
+
+    const started = Date.now();
+    const first = await reader.read();
+    const firstText = new TextDecoder().decode(first.value);
+    expect(firstText).toContain("first");
+    expect(Date.now() - started).toBeLessThan(200);
+
+    let rest = "";
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        break;
+      }
+      rest += new TextDecoder().decode(chunk.value);
+    }
+    expect(rest).toContain("second");
+    expect(rest).toContain("[DONE]");
+  });
+
+  it("returns 404 for an unknown model", async () => {
+    const app = appFor("http://127.0.0.1:1");
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/missing:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(404);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("model_not_found");
+  });
+
+  it("returns 424 when the provider key is missing", async () => {
+    delete process.env.MOCK_KEY;
+    const app = appFor("http://127.0.0.1:1");
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/chat:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(424);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("provider_key_missing");
+  });
+
+  it("passes upstream errors through with their status", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(429, {
+        "content-type": "application/json",
+        "retry-after": "30",
+      });
+      res.end(JSON.stringify({ error: { message: "rate limited" } }));
+    });
+
+    const app = appFor(server.url);
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/chat:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("30");
+    await expect(response.json()).resolves.toMatchObject({
+      error: { message: "rate limited" },
+    });
+  });
+});

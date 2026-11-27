@@ -1,0 +1,22 @@
+{
+  "data": [
+    {
+      "id": "model-a:free",
+      "context_length": 128000,
+      "supports_tools": true,
+      "pricing": { "prompt": "0", "completion": "0" }
+    },
+    {
+      "id": "model-b:free",
+      "context_length": 32768,
+      "supports_tools": false,
+      "pricing": { "prompt": "0", "completion": "0" }
+    },
+    {
+      "id": "model-c",
+      "context_length": 128000,
+      "supports_tools": true,
+      "pricing": { "prompt": "0.5", "completion": "1.5" }
+    }
+  ]
+}
