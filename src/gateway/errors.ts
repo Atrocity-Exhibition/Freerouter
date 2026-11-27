@@ -13,6 +13,7 @@ export function openAiError(
   code: string,
   message: string,
   type: OpenAiErrorType = "invalid_request_error",
+  details?: Record<string, unknown>,
 ): Response {
   return c.json(
     {
@@ -24,6 +25,7 @@ export function openAiError(
       },
       freerouter: {
         code,
+        ...details,
       },
     },
     status,

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Config } from "../../src/config/schema";
 import { createGatewayApp } from "../../src/gateway/server";
 import type { Provider } from "../../src/registry/schema";
+import { setCooldown } from "../../src/store/cooldowns";
 import { openDatabase } from "../../src/store/db";
 import { upsertModels } from "../../src/store/models";
 import { type MockServer, startMockServer } from "../mock-upstream";
@@ -15,6 +16,9 @@ const config: Config = {
   bind: "127.0.0.1",
   gateway_token: "fr_test_token",
   chain: [],
+  disabled_providers: [],
+  disabled_models: [],
+  routes: {},
   sync_interval_hours: 6,
   log_level: "info",
   fallback: false,
@@ -42,6 +46,7 @@ beforeEach(() => {
     "mock",
     [
       { id: "chat:free", contextLength: 8_000, supportsTools: true },
+      { id: "backup:free", contextLength: 8_000, supportsTools: true },
       { id: "with/slash:free", contextLength: null, supportsTools: null },
     ],
     "2026-01-01T00:00:00.000Z",
@@ -107,6 +112,7 @@ describe("gateway", () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as { data: { id: string }[] };
     expect(body.data.map((model) => model.id)).toEqual([
+      "mock/backup:free",
       "mock/chat:free",
       "mock/with/slash:free",
       "free/default",
@@ -193,6 +199,56 @@ describe("gateway", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("x-freerouter-model")).toBe("mock/chat:free");
     expect(JSON.parse(server.requests[0]?.body ?? "{}").model).toBe("chat:free");
+  });
+
+  it("falls back from a rate-limited alias and persists the cooldown", async () => {
+    let calls = 0;
+    server = await startMockServer((_req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        res.writeHead(429, { "retry-after": "60" });
+        res.end(JSON.stringify({ error: "slow down" }));
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: "backup" } }] }));
+      }
+    });
+    const app = appFor(server.url, { chain: ["mock/chat:free", "mock/backup:free"] });
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ model: "free/auto", messages: [{ role: "user", content: "hi" }] }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-freerouter-model")).toBe("mock/backup:free");
+    const body = (await response.json()) as { choices: [{ message: { content: string } }] };
+    expect(body.choices[0].message.content).toBe("backup");
+  });
+
+  it("retries an explicit model on 5xx and cools it after the retry", async () => {
+    let calls = 0;
+    server = await startMockServer((_req, res) => {
+      calls += 1;
+      res.writeHead(503);
+      res.end(JSON.stringify({ error: "unavailable" }));
+    });
+    const app = appFor(server.url, { fallback: false });
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/chat:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(503);
+    expect(calls).toBe(2);
+    const cooldown = db
+      .prepare("SELECT reason FROM cooldowns WHERE provider = ? AND model_id = ?")
+      .get("mock", "chat:free") as { reason?: string } | undefined;
+    expect(cooldown?.reason).toBe("upstream_error");
   });
 
   it("streams upstream chunks instead of buffering them", async () => {
@@ -300,5 +356,110 @@ describe("gateway", () => {
     await expect(response.json()).resolves.toMatchObject({
       error: { message: "rate limited" },
     });
+  });
+
+  it("filters disabled models and providers from /v1/models and blocks them", async () => {
+    const app = appFor("http://127.0.0.1:1", {
+      disabled_models: ["mock/backup:free"],
+      default_model: "mock/backup:free",
+    });
+
+    const modelsResponse = await app.request("http://localhost/v1/models", {
+      headers: AUTH,
+    });
+    expect(modelsResponse.status).toBe(200);
+    const modelsBody = (await modelsResponse.json()) as { data: { id: string }[] };
+    expect(modelsBody.data.map((m) => m.id)).toEqual(["mock/chat:free", "mock/with/slash:free"]);
+
+    const chatResponse = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/backup:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(chatResponse.status).toBe(404);
+
+    const providerDisabledApp = appFor("http://127.0.0.1:1", {
+      disabled_providers: ["mock"],
+    });
+    const providerDisabledModels = await providerDisabledApp.request("http://localhost/v1/models", {
+      headers: AUTH,
+    });
+    const providerDisabledBody = (await providerDisabledModels.json()) as {
+      data: { id: string }[];
+    };
+    expect(providerDisabledBody.data).toEqual([]);
+  });
+
+  it("exposes freerouter/<name> routes and falls back across route entries on 429", async () => {
+    let calls = 0;
+    server = await startMockServer((_req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        res.writeHead(429, { "retry-after": "60" });
+        res.end(JSON.stringify({ error: "rate limited" }));
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: "from-route" } }] }));
+      }
+    });
+
+    const app = appFor(server.url, {
+      routes: { coding: ["mock/chat:free", "mock/backup:free"] },
+    });
+
+    const modelsResponse = await app.request("http://localhost/v1/models", {
+      headers: AUTH,
+    });
+    const modelsBody = (await modelsResponse.json()) as { data: { id: string }[] };
+    expect(modelsBody.data.map((m) => m.id)).toContain("freerouter/coding");
+
+    const chatResponse = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "freerouter/coding",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(chatResponse.status).toBe(200);
+    expect(chatResponse.headers.get("x-freerouter-model")).toBe("mock/backup:free");
+    await expect(chatResponse.json()).resolves.toMatchObject({
+      choices: [{ message: { content: "from-route" } }],
+    });
+  });
+
+  it("hides free/auto and freerouter/<name> when all candidates are disabled or cooling and handles prototype route names", async () => {
+    setCooldown(db, "mock", "chat:free", 60, "rate_limit");
+    const app = appFor("http://127.0.0.1:1", {
+      chain: ["mock/chat:free", "mock/backup:free"],
+      routes: { coding: ["mock/chat:free", "mock/backup:free"] },
+      disabled_models: ["mock/backup:free"],
+    });
+
+    const modelsResponse = await app.request("http://localhost/v1/models", {
+      headers: AUTH,
+    });
+    const modelsBody = (await modelsResponse.json()) as { data: { id: string }[] };
+    expect(modelsBody.data.map((m) => m.id)).toEqual(["mock/chat:free", "mock/with/slash:free"]);
+
+    const coolingAuto = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ model: "free/auto", messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(coolingAuto.status).toBe(404);
+
+    const protoRoute = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "freerouter/toString",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(protoRoute.status).toBe(404);
   });
 });

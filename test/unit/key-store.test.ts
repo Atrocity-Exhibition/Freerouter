@@ -1,13 +1,15 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  applyStagedKeyChanges,
   deleteStoredKey,
   maskKey,
   prepareKeyStorage,
   readStoredKeys,
   resolveProviderKeys,
+  type StagedKeyChange,
   setPreparedKey,
   setStoredKey,
 } from "../../src/keys/store";
@@ -88,5 +90,37 @@ describe("key store", () => {
   it("masks keys to their last four characters", () => {
     expect(maskKey("sk-123456")).toBe("****3456");
     expect(maskKey("abc")).toBe("****");
+  });
+
+  it("no-ops applyStagedKeyChanges when empty without creating keys.enc", async () => {
+    const txn = await applyStagedKeyChanges(new Map());
+    expect(txn.applied).toEqual([]);
+    await expect(stat(join(home, "keys.enc"))).rejects.toThrow();
+    await txn.rollback();
+  });
+
+  it("applies batched sets and deletes in one unlock and rolls back cleanly", async () => {
+    await setStoredKey("unorouter", "sk-old-uno");
+    await setStoredKey("groq", "sk-old-groq");
+
+    const changes = new Map<string, StagedKeyChange>([
+      ["unorouter", { action: "delete" }],
+      ["groq", { action: "set", key: "sk-new-groq" }],
+      ["custom", { action: "set", key: "sk-custom" }],
+    ]);
+
+    const txn = await applyStagedKeyChanges(changes);
+    expect(txn.applied.sort()).toEqual(["custom", "groq", "unorouter"]);
+
+    const afterApply = await readStoredKeys(["unorouter", "groq", "custom"]);
+    expect(afterApply.get("unorouter")).toBeUndefined();
+    expect(afterApply.get("groq")?.key).toBe("sk-new-groq");
+    expect(afterApply.get("custom")?.key).toBe("sk-custom");
+
+    await txn.rollback();
+    const afterRollback = await readStoredKeys(["unorouter", "groq", "custom"]);
+    expect(afterRollback.get("unorouter")?.key).toBe("sk-old-uno");
+    expect(afterRollback.get("groq")?.key).toBe("sk-old-groq");
+    expect(afterRollback.get("custom")).toBeUndefined();
   });
 });

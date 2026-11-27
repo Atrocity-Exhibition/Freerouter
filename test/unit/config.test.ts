@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { initConfig, loadConfig } from "../../src/config/load";
+import { initConfig, loadConfig, writeConfig } from "../../src/config/load";
+import { configSchema, createDefaultConfig } from "../../src/config/schema";
 import { ConfigNotFoundError } from "../../src/util/errors";
 
 let home: string;
@@ -39,5 +40,57 @@ describe("config", () => {
 
     expect(second.created).toBe(false);
     expect(second.config.gateway_token).toBe(first.config.gateway_token);
+  });
+
+  it("defaults disabled lists and routes when loading older config files", async () => {
+    await writeFile(
+      join(home, "config.yaml"),
+      [
+        "port: 8787",
+        "bind: 127.0.0.1",
+        "gateway_token: fr_legacy_token",
+        "chain: []",
+        "sync_interval_hours: 6",
+        "log_level: info",
+        "fallback: false",
+        "request_timeout_ms: 60000",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const loaded = await loadConfig();
+    expect(loaded.disabled_providers).toEqual([]);
+    expect(loaded.disabled_models).toEqual([]);
+    expect(loaded.routes).toEqual({});
+  });
+
+  it("rejects invalid route names containing slashes", () => {
+    const base = createDefaultConfig();
+    expect(() =>
+      configSchema.parse({
+        ...base,
+        routes: { "bad/name": ["mock/chat:free"] },
+      }),
+    ).toThrow();
+  });
+
+  it("writes config atomically with 0600 permissions and persists setup fields", async () => {
+    const config = {
+      ...createDefaultConfig(),
+      disabled_providers: ["groq"],
+      disabled_models: ["openrouter/foo:free"],
+      routes: { coding: ["mock/chat:free", "mock/backup:free"] },
+    };
+
+    await writeConfig(config);
+
+    const loaded = await loadConfig();
+    expect(loaded).toEqual(config);
+
+    const info = await stat(join(home, "config.yaml"));
+    expect(info.mode & 0o777).toBe(0o600);
+
+    const entries = await readdir(home);
+    expect(entries.some((entry) => entry.includes(".tmp"))).toBe(false);
   });
 });

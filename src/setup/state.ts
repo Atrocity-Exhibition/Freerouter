@@ -1,0 +1,214 @@
+import type { Config } from "../config/schema";
+import { maskKey, type StagedKeyChange, type StoredKey } from "../keys/store";
+import type { Provider } from "../registry/schema";
+
+export interface SetupState {
+  initialConfig: Config;
+  config: Config;
+  baseProviders: Provider[];
+  shippedProviderIds: Set<string>;
+  userProviderIds: Set<string>;
+  stagedProviders: Map<string, Provider>;
+  deletedProviders: Set<string>;
+  stagedKeys: Map<string, StagedKeyChange>;
+  storedKeys: Map<string, StoredKey>;
+  envProviderIds: Set<string>;
+}
+
+export interface CreateSetupStateInput {
+  config: Config;
+  providers?: Provider[];
+  shippedProviderIds?: Set<string>;
+  userProviderIds?: Set<string>;
+  storedKeys?: Map<string, StoredKey>;
+  envProviderIds?: Set<string>;
+}
+
+export interface EffectiveKeyStatus {
+  status: "staged" | "deleted" | "env" | "keychain" | "file" | "missing";
+  masked?: string;
+  envOverridesStored: boolean;
+}
+
+function cloneConfig(config: Config): Config {
+  const clonedRoutes: Record<string, string[]> = {};
+  for (const [name, targets] of Object.entries(config.routes)) {
+    clonedRoutes[name] = [...targets];
+  }
+  return {
+    ...config,
+    chain: [...config.chain],
+    disabled_providers: [...config.disabled_providers],
+    disabled_models: [...config.disabled_models],
+    routes: clonedRoutes,
+  };
+}
+
+function uniqueSorted(values: string[]): string[] {
+  return Array.from(new Set(values)).sort((a, b) => a.localeCompare(b));
+}
+
+export function createSetupState(input: CreateSetupStateInput): SetupState {
+  const providers = [...(input.providers ?? [])];
+  const userProviderIds = new Set(input.userProviderIds ?? []);
+  const shippedProviderIds = new Set(
+    input.shippedProviderIds ??
+      providers
+        .filter((provider) => !userProviderIds.has(provider.id))
+        .map((provider) => provider.id),
+  );
+  return {
+    initialConfig: cloneConfig(input.config),
+    config: cloneConfig(input.config),
+    baseProviders: providers,
+    shippedProviderIds,
+    userProviderIds,
+    stagedProviders: new Map(),
+    deletedProviders: new Set(),
+    stagedKeys: new Map(),
+    storedKeys: new Map(input.storedKeys ?? []),
+    envProviderIds: new Set(input.envProviderIds ?? []),
+  };
+}
+
+export function hasUnsavedChanges(state: SetupState): boolean {
+  if (state.stagedProviders.size > 0) return true;
+  if (state.deletedProviders.size > 0) return true;
+  if (state.stagedKeys.size > 0) return true;
+  return JSON.stringify(state.config) !== JSON.stringify(state.initialConfig);
+}
+
+export function effectiveProviders(state: SetupState): Provider[] {
+  const map = new Map<string, Provider>();
+  for (const provider of state.baseProviders) {
+    if (state.deletedProviders.has(provider.id) && !state.shippedProviderIds.has(provider.id)) {
+      continue;
+    }
+    map.set(provider.id, provider);
+  }
+  for (const [id, provider] of state.stagedProviders.entries()) {
+    map.set(id, provider);
+  }
+  return Array.from(map.values()).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function effectiveKeyStatus(state: SetupState, providerId: string): EffectiveKeyStatus {
+  const envOverridesStored = state.envProviderIds.has(providerId);
+  const staged = state.stagedKeys.get(providerId);
+  if (staged?.action === "set") {
+    return {
+      status: "staged",
+      masked: maskKey(staged.key),
+      envOverridesStored,
+    };
+  }
+  if (staged?.action === "delete") {
+    return {
+      status: "deleted",
+      envOverridesStored,
+    };
+  }
+  if (envOverridesStored) {
+    return {
+      status: "env",
+      envOverridesStored: false,
+    };
+  }
+  const stored = state.storedKeys.get(providerId);
+  if (stored) {
+    return {
+      status: stored.source,
+      masked: maskKey(stored.key),
+      envOverridesStored: false,
+    };
+  }
+  return {
+    status: "missing",
+    envOverridesStored: false,
+  };
+}
+
+export function toggleProviderDisabled(state: SetupState, id: string, disabled?: boolean): boolean {
+  const currentlyDisabled = state.config.disabled_providers.includes(id);
+  const nextDisabled = disabled ?? !currentlyDisabled;
+  if (nextDisabled) {
+    state.config.disabled_providers = uniqueSorted([...state.config.disabled_providers, id]);
+  } else {
+    state.config.disabled_providers = state.config.disabled_providers.filter((item) => item !== id);
+  }
+  return nextDisabled;
+}
+
+export function stageProviderKey(state: SetupState, id: string, key: string): void {
+  state.stagedKeys.set(id, { action: "set", key });
+}
+
+export function stageProviderAdd(state: SetupState, provider: Provider, key?: string): void {
+  state.stagedProviders.set(provider.id, provider);
+  state.deletedProviders.delete(provider.id);
+  if (key !== undefined) {
+    stageProviderKey(state, provider.id, key);
+  }
+}
+
+export function stageProviderDelete(state: SetupState, id: string): void {
+  const addedOnlyInMemory =
+    state.stagedProviders.has(id) &&
+    !state.baseProviders.some((provider) => provider.id === id) &&
+    !state.userProviderIds.has(id);
+
+  state.stagedProviders.delete(id);
+
+  if (state.userProviderIds.has(id)) {
+    state.deletedProviders.add(id);
+  }
+
+  if (addedOnlyInMemory && !state.storedKeys.has(id)) {
+    state.stagedKeys.delete(id);
+  } else {
+    state.stagedKeys.set(id, { action: "delete" });
+  }
+}
+
+export function toggleModelDisabled(
+  state: SetupState,
+  canonicalModel: string,
+  disabled?: boolean,
+): boolean {
+  const currentlyDisabled = state.config.disabled_models.includes(canonicalModel);
+  const nextDisabled = disabled ?? !currentlyDisabled;
+  if (nextDisabled) {
+    state.config.disabled_models = uniqueSorted([...state.config.disabled_models, canonicalModel]);
+  } else {
+    state.config.disabled_models = state.config.disabled_models.filter(
+      (item) => item !== canonicalModel,
+    );
+  }
+  return nextDisabled;
+}
+
+export function setDefaultModel(state: SetupState, canonicalModel?: string): void {
+  if (canonicalModel === undefined) {
+    delete state.config.default_model;
+  } else {
+    state.config.default_model = canonicalModel;
+  }
+}
+
+export function setAutoChain(state: SetupState, models: string[]): void {
+  state.config.chain = [...models];
+}
+
+export function setNamedRoute(state: SetupState, name: string, models: string[]): void {
+  state.config.routes[name] = [...models];
+}
+
+export function deleteNamedRoute(state: SetupState, name: string): void {
+  delete state.config.routes[name];
+}
+
+export function toggleFallback(state: SetupState, value?: boolean): boolean {
+  const next = value ?? !state.config.fallback;
+  state.config.fallback = next;
+  return next;
+}

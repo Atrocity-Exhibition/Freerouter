@@ -1,8 +1,14 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadProviders } from "../../src/registry/load";
+import { loadProviderSources, loadProviders } from "../../src/registry/load";
+import {
+  deleteUserProviderFiles,
+  listUserProviderIds,
+  validateNewProviderId,
+  writeUserProvider,
+} from "../../src/registry/user-providers";
 
 let root: string;
 let shippedDir: string;
@@ -57,5 +63,78 @@ describe("loadProviders", () => {
     expect(providers.map((provider) => provider.id)).toEqual(["alpha"]);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("broken.yaml");
+  });
+
+  it("writes a user provider YAML atomically and lists its id", async () => {
+    const filePath = await writeUserProvider(
+      {
+        id: "mycustom",
+        name: "My Custom",
+        base_url: "https://custom.example.com/v1",
+        api_style: "openai",
+        auth: { type: "bearer" },
+        models_endpoint: "/models",
+        free_rule: { type: "price_zero" },
+        key_env: "MYCUSTOM_API_KEY",
+      },
+      userDir,
+    );
+
+    const info = await stat(filePath);
+    expect(info.mode & 0o777).toBe(0o600);
+    expect((await readdir(userDir)).some((entry) => entry.includes(".tmp"))).toBe(false);
+
+    const { providers } = await loadProviders({ shippedDir, userDir });
+    expect(providers.map((p) => p.id)).toEqual(["mycustom"]);
+    await expect(listUserProviderIds(userDir)).resolves.toEqual(new Set(["mycustom"]));
+  });
+
+  it("rejects reserved provider ids free and freerouter", async () => {
+    for (const id of ["free", "freerouter"]) {
+      await expect(
+        writeUserProvider(
+          {
+            id,
+            name: "Reserved",
+            base_url: "https://custom.example.com/v1",
+            api_style: "openai",
+            auth: { type: "bearer" },
+            models_endpoint: "/models",
+            free_rule: { type: "price_zero" },
+          },
+          userDir,
+        ),
+      ).rejects.toThrow(/reserved/i);
+    }
+  });
+
+  it("validates new provider ids and rejects reserved namespaces", () => {
+    expect(validateNewProviderId("my-custom_1")).toBeUndefined();
+    expect(validateNewProviderId("free")).toMatch(/reserved/i);
+    expect(validateNewProviderId("freerouter")).toMatch(/reserved/i);
+    expect(validateNewProviderId("Bad Id")).toBeDefined();
+  });
+
+  it("reports shippedIds and userIds accurately in loadProviderSources", async () => {
+    await writeFile(join(shippedDir, "alpha.yaml"), providerYaml("alpha", "Shipped Alpha"));
+    await writeFile(join(userDir, "alpha.yaml"), providerYaml("alpha", "User Alpha"));
+    await writeFile(join(userDir, "custom.yaml"), providerYaml("custom", "Custom"));
+
+    const sources = await loadProviderSources({ shippedDir, userDir });
+    expect(sources.shippedIds).toEqual(new Set(["alpha"]));
+    expect(sources.userIds).toEqual(new Set(["alpha", "custom"]));
+    expect(sources.providers.find((p) => p.id === "alpha")?.name).toBe("User Alpha");
+  });
+
+  it("removes user provider YAML files matching parsed id regardless of filename and warns on malformed files", async () => {
+    await writeFile(join(userDir, "custom-name.yml"), providerYaml("alpha", "Custom Alpha"));
+    await writeFile(join(userDir, "beta.yaml"), providerYaml("beta", "Beta"));
+    await writeFile(join(userDir, "broken.yaml"), "id: [unterminated");
+
+    const { deleted, warnings } = await deleteUserProviderFiles("alpha", userDir);
+    expect(deleted).toEqual([join(userDir, "custom-name.yml")]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("broken.yaml");
+    expect((await readdir(userDir)).sort()).toEqual(["beta.yaml", "broken.yaml"]);
   });
 });

@@ -71,6 +71,13 @@ export function getActiveModel(
     .get(provider, modelId) as ModelRow | undefined;
 }
 
+export function markModelInactive(db: DatabaseSync, provider: string, modelId: string): void {
+  db.prepare("UPDATE models SET active = 0 WHERE provider = ? AND model_id = ?").run(
+    provider,
+    modelId,
+  );
+}
+
 export function listModels(db: DatabaseSync, filter: ListModelsFilter = {}): ModelRow[] {
   let sql =
     "SELECT provider, model_id, context_length, supports_tools, synced_at FROM models WHERE active = 1";

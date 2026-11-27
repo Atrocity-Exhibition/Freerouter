@@ -1,16 +1,20 @@
+import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { DatabaseSync } from "node:sqlite";
 import { type ServerType, serve } from "@hono/node-server";
 import { Hono } from "hono";
 import type { Config } from "../config/schema";
 import type { Provider } from "../registry/schema";
+import { routeChatCompletion } from "../router/fallback";
+import { isCoolingDown } from "../store/cooldowns";
 import { listModels } from "../store/models";
+import { recordUsage } from "../store/usage";
 import { errorMessage } from "../util/errors";
+import { logRequest } from "../util/logger";
 import { VERSION } from "../version";
 import { gatewayAuth } from "./auth";
-import { forwardChatCompletion, UpstreamTimeoutError } from "./chat";
 import { openAiError } from "./errors";
-import { resolveModel } from "./resolve";
+import { isModelEnabled, resolveModel } from "./resolve";
 
 export interface GatewayContext {
   config: Config;
@@ -27,13 +31,16 @@ export interface StartGatewayOptions extends GatewayContext {
 
 export function createGatewayApp(context: GatewayContext): Hono {
   const app = new Hono();
+  const invalidProviderKeys = new Map<string, string>();
 
   app.get("/health", (c) => c.json({ status: "ok", version: VERSION }));
 
   app.use("/v1/*", gatewayAuth(context.config.gateway_token));
 
   app.get("/v1/models", (c) => {
-    const rows = listModels(context.db);
+    const rows = listModels(context.db).filter((row) =>
+      isModelEnabled(context.config, `${row.provider}/${row.model_id}`),
+    );
     const data = rows.map((row) => ({
       id: `${row.provider}/${row.model_id}`,
       object: "model",
@@ -55,8 +62,17 @@ export function createGatewayApp(context: GatewayContext): Hono {
       });
     }
 
-    const auto = context.config.chain[0];
-    if (auto && activeIds.has(auto)) {
+    const hasAvailableCandidate = (candidates: string[]) =>
+      candidates.some((candidate) => {
+        const slash = candidate.indexOf("/");
+        return (
+          slash > 0 &&
+          activeIds.has(candidate) &&
+          !isCoolingDown(context.db, candidate.slice(0, slash), candidate.slice(slash + 1))
+        );
+      });
+
+    if (hasAvailableCandidate(context.config.chain)) {
       data.push({
         id: "free/auto",
         object: "model",
@@ -65,6 +81,19 @@ export function createGatewayApp(context: GatewayContext): Hono {
         context_length: null,
         supports_tools: false,
       });
+    }
+
+    for (const [name, candidates] of Object.entries(context.config.routes)) {
+      if (hasAvailableCandidate(candidates)) {
+        data.push({
+          id: `freerouter/${name}`,
+          object: "model",
+          created: 0,
+          owned_by: "freerouter",
+          context_length: null,
+          supports_tools: false,
+        });
+      }
     }
 
     return c.json({ object: "list", data });
@@ -87,60 +116,78 @@ export function createGatewayApp(context: GatewayContext): Hono {
       return openAiError(c, 400, "invalid_request", "Request body must include a model.");
     }
 
-    const resolved = resolveModel(context.db, context.providers, context.config, requested);
-    if (!resolved.ok) {
-      return openAiError(c, 404, resolved.code, resolved.message);
-    }
-
-    const { provider, model } = resolved.value;
-    const apiKey = context.providerKeys.get(provider.id);
-    if (!apiKey) {
-      const hint = provider.key_env
-        ? ` Set ${provider.key_env} or run \`freerouter key set ${provider.id}\`.`
-        : ` Run \`freerouter key set ${provider.id}\`.`;
-      return openAiError(
-        c,
-        424,
-        "provider_key_missing",
-        `No key found for provider "${provider.id}".${hint}`,
-      );
-    }
-
+    const startedAt = Date.now();
+    const requestId = randomUUID();
     const stream = body.stream === true;
     try {
-      const { response, model: answeredModel } = await forwardChatCompletion({
-        provider,
-        modelId: model.model_id,
+      const resolved = resolveModel(context.db, context.providers, context.config, requested);
+      if (!resolved.ok) return openAiError(c, 404, resolved.code, resolved.message);
+      const result = await routeChatCompletion({
+        db: context.db,
+        providers: context.providers,
+        config: context.config,
+        providerKeys: context.providerKeys,
+        requested,
         body,
-        apiKey,
-        timeoutMs: context.config.request_timeout_ms,
         clientHeaders: c.req.raw.headers,
         signal: c.req.raw.signal,
+        invalidProviderKeys,
+        onAttempt: (attempt) =>
+          recordUsage(context.db, {
+            provider: attempt.provider,
+            modelId: attempt.modelId,
+            status: attempt.status,
+            latencyMs: attempt.latencyMs,
+          }),
       });
 
+      if (!result.ok) {
+        void logRequest({
+          requestId,
+          method: "POST",
+          path: "/v1/chat/completions",
+          model: requested,
+          status: result.status,
+          latency_ms: Date.now() - startedAt,
+        });
+        return openAiError(c, result.status, result.code, result.message, "api_error", {
+          tried: result.tried,
+        });
+      }
+      const { response, model: answeredModel } = result.value;
+      const slash = answeredModel.indexOf("/");
+      void logRequest({
+        requestId,
+        method: "POST",
+        path: "/v1/chat/completions",
+        model: answeredModel,
+        provider: answeredModel.slice(0, slash),
+        status: response.status,
+        latency_ms: Date.now() - startedAt,
+      });
       return new Response(response.body, {
         status: response.status,
         headers: relayHeaders(response, answeredModel, stream, response.ok),
       });
     } catch (error) {
-      if (error instanceof UpstreamTimeoutError) {
-        return openAiError(
-          c,
-          504,
-          "upstream_timeout",
-          `Provider "${provider.id}" timed out.`,
-          "timeout_error",
-        );
-      }
       if (c.req.raw.signal.aborted) {
         return new Response(null, { status: 499 });
       }
+      const timeout = error instanceof Error && error.name === "UpstreamTimeoutError";
+      void logRequest({
+        requestId,
+        method: "POST",
+        path: "/v1/chat/completions",
+        model: requested,
+        status: timeout ? 504 : 502,
+        latency_ms: Date.now() - startedAt,
+      });
       return openAiError(
         c,
-        502,
-        "upstream_error",
-        `Provider "${provider.id}" request failed: ${errorMessage(error)}`,
-        "api_error",
+        timeout ? 504 : 502,
+        timeout ? "upstream_timeout" : "upstream_error",
+        `Upstream request failed: ${errorMessage(error)}`,
+        timeout ? "timeout_error" : "api_error",
       );
     }
   });

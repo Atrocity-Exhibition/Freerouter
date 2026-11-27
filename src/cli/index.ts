@@ -1,14 +1,18 @@
 import { Command, CommanderError } from "commander";
 import { FreerouterError } from "../util/errors";
 import { VERSION } from "../version";
+import { chainCommand } from "./commands/chain";
 import { envCommand } from "./commands/env";
 import { initCommand } from "./commands/init";
 import { keyCommand } from "./commands/key";
 import { modelsCommand } from "./commands/models";
 import { providersCommand } from "./commands/providers";
+import { setupCommand } from "./commands/setup";
 import { startCommand } from "./commands/start";
+import { statusCommand } from "./commands/status";
 import { syncCommand } from "./commands/sync";
 import { testCommand } from "./commands/test";
+import { tokenCommand } from "./commands/token";
 import { useCommand } from "./commands/use";
 
 export async function main(argv: string[] = process.argv): Promise<void> {
@@ -20,6 +24,7 @@ export async function main(argv: string[] = process.argv): Promise<void> {
     .exitOverride();
 
   program.addCommand(initCommand());
+  program.addCommand(setupCommand());
   program.addCommand(keyCommand());
   program.addCommand(providersCommand());
   program.addCommand(syncCommand());
@@ -28,6 +33,9 @@ export async function main(argv: string[] = process.argv): Promise<void> {
   program.addCommand(envCommand());
   program.addCommand(useCommand());
   program.addCommand(testCommand());
+  program.addCommand(chainCommand());
+  program.addCommand(tokenCommand());
+  program.addCommand(statusCommand());
 
   try {
     await program.parseAsync(argv);

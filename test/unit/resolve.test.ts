@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Config } from "../../src/config/schema";
 import { resolveModel } from "../../src/gateway/resolve";
 import type { Provider } from "../../src/registry/schema";
+import { setCooldown } from "../../src/store/cooldowns";
 import { openDatabase } from "../../src/store/db";
 import { upsertModels } from "../../src/store/models";
 
@@ -24,6 +25,9 @@ const config: Config = {
   bind: "127.0.0.1",
   gateway_token: "fr_test_token",
   chain: [],
+  disabled_providers: [],
+  disabled_models: [],
+  routes: {},
   sync_interval_hours: 6,
   log_level: "info",
   fallback: false,
@@ -131,6 +135,173 @@ describe("resolveModel", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.message).toContain("provider/model");
+    }
+  });
+
+  it("resolves freerouter/<name> from config.routes", () => {
+    const result = resolveModel(
+      db,
+      [provider],
+      { ...config, routes: { coding: ["mock/chat:free"] } },
+      "freerouter/coding",
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.canonical).toBe("mock/chat:free");
+      expect(result.value.requested).toBe("freerouter/coding");
+    }
+  });
+
+  it("rejects disabled models and disabled providers", () => {
+    const disabledModel = resolveModel(
+      db,
+      [provider],
+      { ...config, disabled_models: ["mock/chat:free"] },
+      "mock/chat:free",
+    );
+    expect(disabledModel.ok).toBe(false);
+    if (!disabledModel.ok) {
+      expect(disabledModel.message).toContain("disabled");
+    }
+
+    const disabledProvider = resolveModel(
+      db,
+      [provider],
+      { ...config, disabled_providers: ["mock"] },
+      "mock/chat:free",
+    );
+    expect(disabledProvider.ok).toBe(false);
+    if (!disabledProvider.ok) {
+      expect(disabledProvider.message).toContain('Provider "mock" is disabled.');
+    }
+  });
+
+  it("skips disabled entries when resolving free/auto and freerouter/<name>", () => {
+    const autoResult = resolveModel(
+      db,
+      [provider],
+      {
+        ...config,
+        disabled_models: ["mock/with/slash:free"],
+        chain: ["mock/with/slash:free", "mock/chat:free"],
+      },
+      "free/auto",
+    );
+    expect(autoResult.ok).toBe(true);
+    if (autoResult.ok) {
+      expect(autoResult.value.canonical).toBe("mock/chat:free");
+    }
+
+    const routeResult = resolveModel(
+      db,
+      [provider],
+      {
+        ...config,
+        disabled_models: ["mock/with/slash:free"],
+        routes: { coding: ["mock/with/slash:free", "mock/chat:free"] },
+      },
+      "freerouter/coding",
+    );
+    expect(routeResult.ok).toBe(true);
+    if (routeResult.ok) {
+      expect(routeResult.value.canonical).toBe("mock/chat:free");
+    }
+  });
+
+  it("rejects unconfigured freerouter/<name> routes", () => {
+    const result = resolveModel(db, [provider], config, "freerouter/missing");
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.message).toContain("freerouter/missing");
+    }
+  });
+
+  it("skips cooling-down candidates for free/auto and freerouter/<name>", () => {
+    setCooldown(db, "mock", "with/slash:free", 60, "rate_limit");
+
+    const autoResult = resolveModel(
+      db,
+      [provider],
+      { ...config, chain: ["mock/with/slash:free", "mock/chat:free"] },
+      "free/auto",
+    );
+    expect(autoResult.ok).toBe(true);
+    if (autoResult.ok) {
+      expect(autoResult.value.canonical).toBe("mock/chat:free");
+    }
+
+    const routeResult = resolveModel(
+      db,
+      [provider],
+      { ...config, routes: { coding: ["mock/with/slash:free", "mock/chat:free"] } },
+      "freerouter/coding",
+    );
+    expect(routeResult.ok).toBe(true);
+    if (routeResult.ok) {
+      expect(routeResult.value.canonical).toBe("mock/chat:free");
+    }
+
+    setCooldown(db, "mock", "chat:free", 60, "rate_limit");
+    const allCooling = resolveModel(
+      db,
+      [provider],
+      { ...config, routes: { coding: ["mock/with/slash:free", "mock/chat:free"] } },
+      "freerouter/coding",
+    );
+    expect(allCooling.ok).toBe(false);
+    if (!allCooling.ok) {
+      expect(allCooling.code).toBe("model_not_found");
+    }
+  });
+
+  it("rejects free/default when default_model or its provider is disabled", () => {
+    const modelDisabled = resolveModel(
+      db,
+      [provider],
+      { ...config, default_model: "mock/chat:free", disabled_models: ["mock/chat:free"] },
+      "free/default",
+    );
+    expect(modelDisabled.ok).toBe(false);
+
+    const providerDisabled = resolveModel(
+      db,
+      [provider],
+      { ...config, default_model: "mock/chat:free", disabled_providers: ["mock"] },
+      "free/default",
+    );
+    expect(providerDisabled.ok).toBe(false);
+  });
+
+  it("ignores Object.prototype keys in config.routes and keeps free/freerouter reserved", () => {
+    const toStringResult = resolveModel(db, [provider], config, "freerouter/toString");
+    expect(toStringResult.ok).toBe(false);
+
+    const constructorResult = resolveModel(db, [provider], config, "freerouter/constructor");
+    expect(constructorResult.ok).toBe(false);
+
+    const rogueProvider: Provider = { ...provider, id: "freerouter" };
+    upsertModels(
+      db,
+      "freerouter",
+      [{ id: "coding", contextLength: 8000, supportsTools: true }],
+      "2026-01-01T00:00:00.000Z",
+    );
+    const reservedResult = resolveModel(db, [provider, rogueProvider], config, "freerouter/coding");
+    expect(reservedResult.ok).toBe(false);
+  });
+
+  it("omits disabled models from suggestions", () => {
+    const result = resolveModel(
+      db,
+      [provider],
+      { ...config, disabled_models: ["mock/chat:free"] },
+      "mock/chat",
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.message).not.toContain("mock/chat:free");
     }
   });
 });

@@ -16,6 +16,11 @@ export interface LoadProvidersResult {
   warnings: string[];
 }
 
+export interface LoadProviderSourcesResult extends LoadProvidersResult {
+  shippedIds: Set<string>;
+  userIds: Set<string>;
+}
+
 export function defaultShippedProvidersDir(): string {
   const candidates = [
     join(import.meta.dirname, "..", "providers"),
@@ -28,23 +33,35 @@ export function defaultShippedProvidersDir(): string {
 export async function loadProviders(
   options: LoadProvidersOptions = {},
 ): Promise<LoadProvidersResult> {
+  const { providers, warnings } = await loadProviderSources(options);
+  return { providers, warnings };
+}
+
+export async function loadProviderSources(
+  options: LoadProvidersOptions = {},
+): Promise<LoadProviderSourcesResult> {
   const shippedDir = options.shippedDir ?? defaultShippedProvidersDir();
   const userDir = options.userDir ?? providersDir();
   const warnings: string[] = [];
   const byId = new Map<string, Provider>();
+  const shippedIds = new Set<string>();
+  const userIds = new Set<string>();
 
-  await loadDirectory(shippedDir, byId, warnings, "shipped");
-  await loadDirectory(userDir, byId, warnings, "user");
+  await loadDirectory(shippedDir, byId, shippedIds, warnings, "shipped");
+  await loadDirectory(userDir, byId, userIds, warnings, "user");
 
   return {
     providers: [...byId.values()].sort((a, b) => a.id.localeCompare(b.id)),
     warnings,
+    shippedIds,
+    userIds,
   };
 }
 
 async function loadDirectory(
   dir: string,
   byId: Map<string, Provider>,
+  ids: Set<string>,
   warnings: string[],
   source: "shipped" | "user",
 ): Promise<void> {
@@ -66,6 +83,7 @@ async function loadDirectory(
     try {
       const parsed = providerSchema.parse(parse(await readFile(path, "utf8")));
       byId.set(parsed.id, parsed);
+      ids.add(parsed.id);
     } catch (error) {
       warnings.push(`Skipping ${source} provider file ${path}: ${errorMessage(error)}`);
     }

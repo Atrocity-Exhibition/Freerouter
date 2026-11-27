@@ -2,13 +2,16 @@
 
 ## Status
 
-Gateway MVP + key storage (M3). Implemented: `init`, `providers`, `sync`,
-`models`, `start`, `env`, `use`, `test`, `key set|rm|list`, provider
-schema/override, SQLite cache, OS-keychain/encrypted key storage, the gateway
-routes `/health`, `/v1/models`, `/v1/chat/completions`, and tests. Not
-implemented yet: fallback/cooldowns, `chain`, `status`, `token rotate`,
-embeddings. Do not claim unimplemented features work. If code and this file
-disagree, trust the code and update this file.
+Gateway M4 reliability + key storage + interactive setup. Implemented: `init`,
+`setup`, `providers`, `sync`, `models`, `start`, `env`, `use`, `test`,
+`chain set|show|clear`, `status`, `token rotate`, `key set|rm|list`, provider
+schema/override, SQLite cache, persistent cooldowns and usage tracking,
+OS-keychain/encrypted key storage, metadata-only request logs, fallback routing,
+custom named routes (`freerouter/<name>`), global disabled providers/models,
+and the gateway routes `/health`, `/v1/models`, `/v1/chat/completions`.
+Embeddings and prompt/response compression remain unimplemented. Do not claim
+unimplemented features work. If code and this file disagree, trust the code and
+update this file.
 
 ## What FreeRouter is
 
@@ -145,7 +148,7 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 - M3 reads provider keys from `key_env` first, then the OS keychain or
   `keys.enc`. `providers` reports `env`, `keychain`, `file`, or `missing`.
 - `gateway start` preloads keys once; per-request gateway code never prompts.
-- Planned cooldown behavior (not implemented yet):
+- Cooldown behavior:
   - `429`: honor `Retry-After`, else 60s.
   - `5xx`/timeout: retry once on the same model, then fall back; 30s cooldown.
   - `401`/`403`: do not retry; mark the provider key invalid until the key
@@ -172,15 +175,18 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 ## Routing and streaming
 
 - Implemented aliases: `provider/model` selects directly; `free/default`
-  resolves to `default_model`; `free/auto` resolves to the first chain entry.
-  Cooldown-aware `free/auto` and fallback are not implemented yet.
+  resolves to `default_model`; `free/auto` resolves to the first non-disabled,
+  non-cooling chain entry; `freerouter/<name>` resolves to the first active,
+  non-disabled, non-cooling entry in `config.routes[name]`.
+- `free` and `freerouter` are reserved provider namespaces; `disabled_providers`
+  and `disabled_models` block models globally across `/v1/models`,
+  `resolveModel()`, aliases, and fallback.
 - Split on the first slash only, so `provider/model/with/slashes` keeps the
   provider id and the full model id.
 - Fall back only before the first streamed byte. After streaming starts, pass
   errors through; switching models mid-answer corrupts the output.
-- Explicit model requests do not fall back by default; aliases do.
-  `fallback: true` enables it. The spec flags this default as needing
-  confirmation. Fallback itself is not implemented yet.
+- Explicit model requests do not fall back by default; aliases (`free/default`,
+  `free/auto`, `freerouter/<name>`) do. `fallback: true` enables explicit fallback.
 - Forward the body unchanged except: strip the provider prefix and replace the
   auth header with the provider key. Drop the client `authorization`, `cookie`,
   `host`, `content-length`, `accept-encoding`, and hop-by-hop headers. Pass SSE
@@ -194,25 +200,29 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 - Every request except `/health` requires
   `Authorization: Bearer <gateway_token>`; otherwise 401
   `invalid_gateway_token`.
-- `/v1/models` reads active cached models and returns `provider/model` IDs.
-  Aliases `free/default` and `free/auto` appear when configured and active.
+- `/v1/models` reads active, non-disabled cached models and returns
+  `provider/model` IDs. Aliases `free/default`, `free/auto`, and configured
+  `freerouter/<name>` routes appear when active, enabled, and non-cooling.
 - Errors use the OpenAI error shape plus a `freerouter` field. Implemented codes:
   400 `invalid_request`, 401 `invalid_gateway_token`, 404 `model_not_found`, 424
   `provider_key_missing`, 502 `upstream_error`, 504 `upstream_timeout`.
-  `all_models_failed` belongs to the later fallback milestone.
+  `all_models_failed` is returned when every eligible fallback candidate fails.
 - Upstream non-2xx responses pass through with their status and body.
-- Logs are JSON lines in `~/.freerouter/logs/`, rotated daily, 7 days kept.
-  Gateway request logging is not wired yet.
+- Logs are metadata-only JSON lines in `~/.freerouter/logs/`, rotated daily,
+  with 7 days kept.
 
 ## CLI surface
 
-Implemented: `init` (safe to re-run), `providers`, `sync [provider]`, `models`
-(`--provider`, `--search`, `--tools`, `--json`), `start` (`--port`, `--bind`),
-`env` (`--format openai|json`), `use <provider/model>`, `test <provider/model>`
-(`--prompt`, `--json`), `key set|rm|list` (`--json` on list).
+Implemented: `init` (safe to re-run), `setup` (interactive configuration wizard),
+`providers`, `sync [provider]`, `models` (`--provider`, `--search`, `--tools`,
+`--json`), `start` (`--port`, `--bind`), `env` (`--format openai|json`),
+`use <provider/model>`, `test <provider/model>` (`--prompt`, `--json`),
+`chain set|show|clear`, `status`, `token rotate`, `key set|rm|list`
+(`--json` on list).
 
-Planned: `chain set|show|clear`, `status`, `token rotate`, and guided setup with
-no arguments. `sync` exits non-zero if every provider fails.
+Planned: guided setup when invoking `freerouter` with no arguments; compression
+(shown as `not implemented` in `setup`). `sync` exits non-zero if every provider
+fails.
 
 ## Testing
 
