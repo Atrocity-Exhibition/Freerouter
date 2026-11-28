@@ -847,4 +847,37 @@ describe("freerouter setup command", () => {
     expect(saved.default_model).toBe("alpha/m1:free");
     expect(saved.chain).toEqual(["alpha/m2:free", "alpha/m4:free", "alpha/m3:free"]);
   });
+
+  it("hides cached models from unconfigured key_env providers in setup", async () => {
+    await writeConfig(createDefaultConfig());
+    await writeUserProvider({
+      id: "unconfigured",
+      name: "Unconfigured",
+      base_url: "https://unconfigured.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+      key_env: "UNCONFIGURED_API_KEY",
+    });
+
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "unconfigured",
+      [{ id: "hidden:free", contextLength: 8192, supportsTools: true }],
+      "2026-11-27T00:00:00Z",
+    );
+    db.close();
+
+    const { prompts, notes, selectOptionSnapshots } = createScriptedPrompts(["models", "exit"]);
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: false, cancelled: false });
+
+    const mainMenu = selectOptionSnapshots.find(
+      (s) => s.message === "Select configuration section",
+    );
+    expect(mainMenu?.options.find((o) => o.value === "models")?.hint).toBe("0 enabled");
+    expect(notes.some((n) => n.includes("Add a provider API key first"))).toBe(true);
+  });
 });

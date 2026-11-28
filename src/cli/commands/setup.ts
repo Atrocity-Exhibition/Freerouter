@@ -330,6 +330,18 @@ function canonicalModels(models: ModelRow[]): string[] {
   return models.map((model) => `${model.provider}/${model.model_id}`);
 }
 
+function isProviderUsable(state: SetupState, providerId: string): boolean {
+  const provider = effectiveProviders(state).find((entry) => entry.id === providerId);
+  if (!provider) {
+    return false;
+  }
+  return !provider.key_env || isKeyConfigured(state, providerId);
+}
+
+function usableModels(state: SetupState, models: ModelRow[]): ModelRow[] {
+  return models.filter((model) => isProviderUsable(state, model.provider));
+}
+
 function activeEnabledModels(state: SetupState, models: ModelRow[]): string[] {
   const disabledProviders = new Set(state.config.disabled_providers);
   const disabledModels = new Set(state.config.disabled_models);
@@ -792,12 +804,15 @@ async function configureModelsFlow(
   screen: SetupScreen,
   modelPicker: ModelPickerFn,
   persistSetup: PersistSetupFn,
+  hasHiddenCachedModels = false,
 ): Promise<boolean> {
   const pickerModels = canonicalModels(models);
   if (pickerModels.length === 0) {
     pushNotice(screen, {
       kind: "note",
-      message: "No cached models found. Run `freerouter sync` first.",
+      message: hasHiddenCachedModels
+        ? "No models from configured providers. Add a provider API key first."
+        : "No cached models found. Run `freerouter sync` first.",
       title: "Models",
     });
     return true;
@@ -1441,10 +1456,11 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     renderMenuScreen(prompts, screen);
     const allProviders = effectiveProviders(state);
     const currentModels = mergeEffectiveModels(baseModels, state);
+    const availableModels = usableModels(state, currentModels);
     const enabledProviderCount = allProviders.filter(
       (provider) => !state.config.disabled_providers.includes(provider.id),
     ).length;
-    const enabledModelCount = activeEnabledModels(state, currentModels).length;
+    const enabledModelCount = activeEnabledModels(state, availableModels).length;
     const routeCount = Object.keys(state.config.routes).length;
 
     const choice = await prompts.select<
@@ -1495,7 +1511,14 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "models") {
-      const ok = await configureModelsFlow(state, currentModels, screen, modelPicker, persistSetup);
+      const ok = await configureModelsFlow(
+        state,
+        availableModels,
+        screen,
+        modelPicker,
+        persistSetup,
+        currentModels.length > availableModels.length,
+      );
       if (!ok) {
         closeOutro();
         return { saved: anySaved, cancelled: true };
@@ -1506,7 +1529,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     if (choice === "routing") {
       const ok = await configureRoutingAndFallbackFlow(
         state,
-        currentModels,
+        availableModels,
         prompts,
         screen,
         persistSetup,

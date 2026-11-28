@@ -214,8 +214,8 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 ## CLI surface
 
 Implemented: `init` (safe to re-run), `setup` (interactive configuration wizard),
-`providers` (`--enabled`, `--json`), `sync [provider]`, `models` (`--provider`,
-`--search`, `--tools`, `--enabled`, `--json`), `start` (`--port`, `--bind`),
+`providers` (`--enabled`, `--json`), `sync [provider]` (`--all`, `--json`), `models` (`--provider`,
+`--search`, `--tools`, `--enabled`, `--all`, `--json`), `start` (`--port`, `--bind`),
 `env` (`--format openai|json`), `use <provider/model>`, `test <provider/model>`
 (`--prompt`, `--json`), `chain set|show|clear`, `status`, `token rotate`,
 `key set|rm|list` (`--json` on list). Running `freerouter` with no arguments in

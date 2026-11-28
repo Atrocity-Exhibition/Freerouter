@@ -7,6 +7,7 @@ import { providersCommand } from "../../src/cli/commands/providers";
 import { statusCommand } from "../../src/cli/commands/status";
 import { writeConfig } from "../../src/config/load";
 import { createDefaultConfig } from "../../src/config/schema";
+import { writeUserProvider } from "../../src/registry/user-providers";
 import { openDatabase } from "../../src/store/db";
 import { upsertModels } from "../../src/store/models";
 
@@ -28,6 +29,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   delete process.env.FREEROUTER_HOME;
+  delete process.env.GROQ_API_KEY;
   await rm(home, { recursive: true, force: true });
 });
 
@@ -91,6 +93,7 @@ describe("status command", () => {
 
 describe("models command", () => {
   it("marks disabled models and can hide them", async () => {
+    process.env.GROQ_API_KEY = "sk-groq";
     await writeConfig({
       ...createDefaultConfig(),
       disabled_models: ["groq/llama:free"],
@@ -107,15 +110,68 @@ describe("models command", () => {
   });
 
   it("reports the disabled flag in JSON", async () => {
+    process.env.GROQ_API_KEY = "sk-groq";
     await writeConfig({
       ...createDefaultConfig(),
       disabled_providers: ["groq"],
     });
 
     const lines = await captureLogs(() => modelsCommand().parseAsync(["node", "models", "--json"]));
-    const rows = JSON.parse(lines.join("\n")) as Array<{ model: string; disabled: boolean }>;
+    const rows = JSON.parse(lines.join("\n")) as Array<{
+      model: string;
+      disabled: boolean;
+      configured: boolean;
+    }>;
 
-    expect(rows.find((row) => row.model === "groq/llama:free")?.disabled).toBe(true);
+    expect(rows.find((row) => row.model === "groq/llama:free")).toMatchObject({
+      disabled: true,
+      configured: true,
+    });
+  });
+
+  it("hides models from unconfigured providers by default and reveals them with --all", async () => {
+    await writeConfig(createDefaultConfig());
+
+    const defaultLines = await captureLogs(() => modelsCommand().parseAsync(["node", "models"]));
+    expect(defaultLines.join("\n")).toContain("freerouter models --all");
+    expect(defaultLines.join("\n")).not.toContain("groq/llama:free");
+
+    const allLines = await captureLogs(() =>
+      modelsCommand().parseAsync(["node", "models", "--all"]),
+    );
+    expect(allLines.join("\n")).toContain("groq/llama:free");
+    expect(allLines.join("\n")).toContain("[no key]");
+
+    const allJson = await captureLogs(() =>
+      modelsCommand().parseAsync(["node", "models", "--all", "--json"]),
+    );
+    const rows = JSON.parse(allJson.join("\n")) as Array<{ model: string; configured: boolean }>;
+    expect(rows.find((row) => row.model === "groq/llama:free")?.configured).toBe(false);
+  });
+
+  it("includes keyless custom providers without requiring a key", async () => {
+    await writeConfig(createDefaultConfig());
+    await writeUserProvider({
+      id: "localmock",
+      name: "Local Mock",
+      base_url: "http://127.0.0.1:9999/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "localmock",
+      [{ id: "dev:free", contextLength: 4096, supportsTools: false }],
+      "2026-01-01T00:00:00.000Z",
+    );
+    db.close();
+
+    const lines = await captureLogs(() => modelsCommand().parseAsync(["node", "models"]));
+    expect(lines.join("\n")).toContain("localmock/dev:free");
+    expect(lines.join("\n")).not.toContain("groq/llama:free");
   });
 });
 
