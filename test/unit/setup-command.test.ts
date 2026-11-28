@@ -223,24 +223,21 @@ describe("freerouter setup command", () => {
       "back",
       // 2. Models: picker disables beta/m1:free and sets default beta/m2:free
       "models",
-      // 3. Routing: create custom route freerouter/coding
+      // 3. Routing & fallback: create custom route, enable explicit fallback, and set fallback order
       "routing",
       "create_route",
       "coding",
       "add",
       "beta/m2:free",
       "back",
-      "back",
-      // 4. Fallback: enable explicit fallback and set fallback order, then view compression notice
-      "fallback",
-      "toggle",
-      "order",
+      "toggle_fallback",
+      "fallback_order",
       "add",
       "beta/m2:free",
       "back",
       "back",
       "compression",
-      // 5. Exit (settings are already applied)
+      // 4. Exit (settings are already applied)
       "exit",
     ]);
 
@@ -466,10 +463,10 @@ describe("freerouter setup command", () => {
     await writeConfig(createDefaultConfig());
 
     const { prompts, errors } = createScriptedPrompts([
-      "fallback",
-      "toggle", // attempt 1: fails -> error notice
-      "toggle", // attempt 2 (false): succeeds
-      "toggle", // attempt 3 (true): succeeds
+      "routing",
+      "toggle_fallback", // attempt 1: fails -> error notice
+      "toggle_fallback", // attempt 2 (false): succeeds
+      "toggle_fallback", // attempt 3 (true): succeeds
       "back",
       "exit",
     ]);
@@ -722,7 +719,63 @@ describe("freerouter setup command", () => {
     expect(events[compressionNoteIdx + 1]).toBe("select:Select configuration section");
   });
 
-  it("configures fallback enable/disable and default/2nd/3rd/add-more order, while routing keeps custom routes only", async () => {
+  it("returns to provider menu on Esc or empty Enter when setting API key and hides default in models hint", async () => {
+    await writeConfig({
+      ...createDefaultConfig(),
+      default_model: "alpha/m1:free",
+    });
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+    await setStoredKey("alpha", "sk-keep-me");
+
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "alpha",
+      [{ id: "m1:free", contextLength: 8192, supportsTools: true }],
+      "2026-11-27T00:00:00Z",
+    );
+    db.close();
+
+    const { prompts, selectOptionSnapshots } = createScriptedPrompts([
+      "providers",
+      "provider:alpha",
+      "key",
+      CANCEL, // Esc while typing key -> returns to provider menu, does not exit setup
+      "key",
+      "   ", // empty Enter -> returns to provider menu without changing key
+      "back",
+      "back",
+      "exit",
+    ]);
+
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: false, cancelled: false });
+    expect((await readStoredKeys(["alpha"])).get("alpha")?.key).toBe("sk-keep-me");
+
+    const mainMenu = selectOptionSnapshots.find(
+      (s) => s.message === "Select configuration section",
+    );
+    expect(mainMenu?.options.map((o) => o.value)).toEqual([
+      "providers",
+      "models",
+      "routing",
+      "compression",
+      "exit",
+    ]);
+    const modelsOpt = mainMenu?.options.find((o) => o.value === "models");
+    expect(modelsOpt?.hint).toBe("1 enabled");
+    expect(modelsOpt?.hint).not.toContain("default:");
+  });
+
+  it("merges routing & fallback into one menu with enable/disable, fallback order, and custom routes", async () => {
     await writeConfig(createDefaultConfig());
     await writeUserProvider({
       id: "alpha",
@@ -750,10 +803,8 @@ describe("freerouter setup command", () => {
 
     const { prompts, selectOptionSnapshots } = createScriptedPrompts([
       "routing",
-      "back",
-      "fallback",
-      "toggle", // enable fallback
-      "order",
+      "toggle_fallback", // enable fallback
+      "fallback_order",
       "default",
       "alpha/m1:free",
       "slot:0", // 2nd option
@@ -765,15 +816,22 @@ describe("freerouter setup command", () => {
       "move_up",
       "2", // move 4th option (index 2 in chain) up ahead of 3rd option
       "back", // Done
-      "back", // Back from fallback submenu
+      "back", // Back from routing & fallback menu
       "exit",
     ]);
 
     const result = await runSetupSession({ isTty: true, prompts });
     expect(result).toEqual({ saved: true, cancelled: false });
 
-    const fallbackMenu = selectOptionSnapshots.find((s) => s.message === "Configure fallback");
-    expect(fallbackMenu?.options.map((o) => o.value)).toEqual(["toggle", "order", "back"]);
+    const routingMenu = selectOptionSnapshots.find(
+      (s) => s.message === "Configure routing & fallback",
+    );
+    expect(routingMenu?.options.map((o) => o.value)).toEqual([
+      "toggle_fallback",
+      "fallback_order",
+      "create_route",
+      "back",
+    ]);
 
     const orderMenu = selectOptionSnapshots.find((s) => s.message === "Fallback order");
     expect(orderMenu?.options.map((o) => o.value)).toEqual([
@@ -783,11 +841,6 @@ describe("freerouter setup command", () => {
       "add",
       "back",
     ]);
-
-    const routingMenu = selectOptionSnapshots.find(
-      (s) => s.message === "Configure custom routes (freerouter/<name>)",
-    );
-    expect(routingMenu?.options.some((o) => o.value === "chain")).toBe(false);
 
     const saved = await loadConfig();
     expect(saved.fallback).toBe(true);

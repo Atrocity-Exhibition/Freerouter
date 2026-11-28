@@ -596,11 +596,11 @@ async function manageSingleProviderFlow(
         );
       }
       const secret = await promptPasswordOrCancel(prompts, {
-        message: `API key for ${provider.id}`,
-        validate: (value) => (value.trim().length === 0 ? "API key cannot be empty." : undefined),
+        message: `API key for ${provider.id} (Esc or empty Enter to go back)`,
       });
-      if (secret === CANCEL_SENTINEL) return false;
+      if (secret === CANCEL_SENTINEL) continue;
       const trimmedSecret = secret.trim();
+      if (trimmedSecret.length === 0) continue;
       stageProviderKey(state, provider.id, trimmedSecret);
       await autoSyncProvider(state, provider, trimmedSecret, screen, fetchModelsFn);
       await persistSetup();
@@ -1220,7 +1220,7 @@ async function editFallbackOrderFlow(
   }
 }
 
-async function configureFallbackFlow(
+async function configureRoutingAndFallbackFlow(
   state: SetupState,
   models: ModelRow[],
   prompts: SetupPrompts,
@@ -1233,53 +1233,21 @@ async function configureFallbackFlow(
       `default: ${state.config.default_model ?? "unset"}`,
       ...state.config.chain.map((entry, idx) => `${ordinal(idx + 2)}: ${entry}`),
     ].join(" -> ");
-
-    const action = await prompts.select<"toggle" | "order" | "back">({
-      message: "Configure fallback",
-      backValue: "back",
-      options: [
-        {
-          value: "toggle",
-          label: state.config.fallback ? "Disable fallback" : "Enable fallback",
-          hint: state.config.fallback
-            ? "currently enabled (explicit models fall back to chain)"
-            : "currently disabled (explicit models do not fall back)",
-        },
-        {
-          value: "order",
-          label: "Fallback order (default / 2nd / 3rd / add more)",
-          hint: orderSummary,
-        },
-        { value: "back", label: "Back" },
-      ],
-    });
-    if (prompts.isCancel(action)) return false;
-    if (action === "back") return true;
-
-    if (action === "toggle") {
-      toggleFallback(state);
-      await persistSetup();
-      continue;
-    }
-
-    if (action === "order") {
-      const ok = await editFallbackOrderFlow(state, models, prompts, screen, persistSetup);
-      if (!ok) return false;
-    }
-  }
-}
-
-async function configureRoutingFlow(
-  state: SetupState,
-  models: ModelRow[],
-  prompts: SetupPrompts,
-  screen: SetupScreen,
-  persistSetup: PersistSetupFn,
-): Promise<boolean> {
-  while (true) {
-    renderMenuScreen(prompts, screen);
     const routeNames = Object.keys(state.config.routes).sort((a, b) => a.localeCompare(b));
+
     const options: SelectOption<string>[] = [
+      {
+        value: "toggle_fallback",
+        label: state.config.fallback ? "Disable fallback" : "Enable fallback",
+        hint: state.config.fallback
+          ? "currently enabled (explicit models fall back to chain)"
+          : "currently disabled (explicit models do not fall back)",
+      },
+      {
+        value: "fallback_order",
+        label: "Fallback order (default / 2nd / 3rd / add more)",
+        hint: orderSummary,
+      },
       {
         value: "create_route",
         label: "Create custom route (freerouter/<name>)",
@@ -1287,19 +1255,31 @@ async function configureRoutingFlow(
       },
       ...routeNames.map((name) => ({
         value: `route:${name}`,
-        label: `freerouter/${name}`,
+        label: `Custom route: freerouter/${name}`,
         hint: state.config.routes[name]?.join(" -> ") || "empty",
       })),
       { value: "back", label: "Back" },
     ];
 
     const choice = await promptSelectOrCancel<string>(prompts, {
-      message: "Configure custom routes (freerouter/<name>)",
+      message: "Configure routing & fallback",
       options,
       backValue: "back",
     });
     if (choice === CANCEL_SENTINEL) return false;
     if (choice === "back") return true;
+
+    if (choice === "toggle_fallback") {
+      toggleFallback(state);
+      await persistSetup();
+      continue;
+    }
+
+    if (choice === "fallback_order") {
+      const ok = await editFallbackOrderFlow(state, models, prompts, screen, persistSetup);
+      if (!ok) return false;
+      continue;
+    }
 
     if (choice === "create_route") {
       renderMenuScreen(prompts, screen);
@@ -1318,7 +1298,7 @@ async function configureRoutingFlow(
           return undefined;
         },
       });
-      if (nameRaw === CANCEL_SENTINEL) return false;
+      if (nameRaw === CANCEL_SENTINEL) continue;
       const routeName = nameRaw.trim();
       const result = await editCandidateListFlow(
         `freerouter/${routeName}`,
@@ -1468,7 +1448,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     const routeCount = Object.keys(state.config.routes).length;
 
     const choice = await prompts.select<
-      "providers" | "models" | "routing" | "fallback" | "compression" | "exit"
+      "providers" | "models" | "routing" | "compression" | "exit"
     >({
       message: "Select configuration section",
       options: [
@@ -1480,17 +1460,12 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
         {
           value: "models",
           label: "Configure models",
-          hint: `${enabledModelCount} enabled, default: ${state.config.default_model ?? "unset"}`,
+          hint: `${enabledModelCount} enabled`,
         },
         {
           value: "routing",
-          label: "Configure custom routes (freerouter/<name>)",
-          hint: `${routeCount} custom route(s)`,
-        },
-        {
-          value: "fallback",
-          label: "Configure fallback",
-          hint: `${state.config.fallback ? "enabled" : "disabled"} | order: ${state.config.chain.length}`,
+          label: "Configure routing & fallback",
+          hint: `fallback: ${state.config.fallback ? "enabled" : "disabled"} | order: ${state.config.chain.length} | routes: ${routeCount}`,
         },
         {
           value: "compression",
@@ -1529,16 +1504,13 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "routing") {
-      const ok = await configureRoutingFlow(state, currentModels, prompts, screen, persistSetup);
-      if (!ok) {
-        closeOutro();
-        return { saved: anySaved, cancelled: true };
-      }
-      continue;
-    }
-
-    if (choice === "fallback") {
-      const ok = await configureFallbackFlow(state, currentModels, prompts, screen, persistSetup);
+      const ok = await configureRoutingAndFallbackFlow(
+        state,
+        currentModels,
+        prompts,
+        screen,
+        persistSetup,
+      );
       if (!ok) {
         closeOutro();
         return { saved: anySaved, cancelled: true };
