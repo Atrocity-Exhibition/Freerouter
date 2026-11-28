@@ -148,6 +148,9 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 - M3 reads provider keys from `key_env` first, then the OS keychain or
   `keys.enc`. `providers` reports `env`, `keychain`, `file`, or `missing`.
 - `gateway start` preloads keys once; per-request gateway code never prompts.
+- `start` syncs when the cache is empty, skips providers whose `key_env` is
+  unset, and resyncs every `sync_interval_hours` while running. Config, token,
+  and key changes require a gateway restart.
 - Cooldown behavior:
   - `429`: honor `Retry-After`, else 60s.
   - `5xx`/timeout: retry once on the same model, then fall back; 30s cooldown.
@@ -214,15 +217,15 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 ## CLI surface
 
 Implemented: `init` (safe to re-run), `setup` (interactive configuration wizard),
-`providers`, `sync [provider]`, `models` (`--provider`, `--search`, `--tools`,
-`--json`), `start` (`--port`, `--bind`), `env` (`--format openai|json`),
-`use <provider/model>`, `test <provider/model>` (`--prompt`, `--json`),
-`chain set|show|clear`, `status`, `token rotate`, `key set|rm|list`
-(`--json` on list).
+`providers` (`--enabled`, `--json`), `sync [provider]`, `models` (`--provider`,
+`--search`, `--tools`, `--enabled`, `--json`), `start` (`--port`, `--bind`),
+`env` (`--format openai|json`), `use <provider/model>`, `test <provider/model>`
+(`--prompt`, `--json`), `chain set|show|clear`, `status`, `token rotate`,
+`key set|rm|list` (`--json` on list). Running `freerouter` with no arguments in
+a TTY opens `setup`.
 
-Planned: guided setup when invoking `freerouter` with no arguments; compression
-(shown as `not implemented` in `setup`). `sync` exits non-zero if every provider
-fails.
+Planned: compression (shown as `not implemented` in `setup`). `sync` exits
+non-zero if every provider fails.
 
 ## Testing
 

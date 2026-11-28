@@ -83,6 +83,21 @@ export function hasUnsavedChanges(state: SetupState): boolean {
   return JSON.stringify(state.config) !== JSON.stringify(state.initialConfig);
 }
 
+/** Number of distinct pending edits, used for the save/cancel menu labels. */
+export function unsavedChangeCount(state: SetupState): number {
+  let count =
+    state.stagedProviders.size +
+    state.deletedProviders.size +
+    state.stagedKeys.size +
+    state.stagedModels.size;
+  for (const key of Object.keys(state.config) as Array<keyof Config>) {
+    if (JSON.stringify(state.config[key]) !== JSON.stringify(state.initialConfig[key])) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function effectiveProviders(state: SetupState): Provider[] {
   const map = new Map<string, Provider>();
   for (const provider of state.baseProviders) {

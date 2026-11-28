@@ -20,6 +20,14 @@ export interface ResolveFailure {
 
 export type ResolveResult = { ok: true; value: ResolvedModel } | ResolveFailure;
 
+export function isCanonicalModelId(value: string): boolean {
+  const slash = value.indexOf("/");
+  if (slash <= 0 || slash === value.length - 1) {
+    return false;
+  }
+  return !RESERVED_PROVIDER_IDS.has(value.slice(0, slash));
+}
+
 export function isModelEnabled(config: Config, canonical: string): boolean {
   const slash = canonical.indexOf("/");
   if (slash <= 0 || slash === canonical.length - 1) {
@@ -29,17 +37,6 @@ export function isModelEnabled(config: Config, canonical: string): boolean {
   return (
     !config.disabled_providers.includes(providerId) && !config.disabled_models.includes(canonical)
   );
-}
-
-export function getRouteCandidates(config: Config, requested: string): string[] | null {
-  if (requested === "free/auto") {
-    return config.chain;
-  }
-  if (requested.startsWith("freerouter/")) {
-    const name = requested.slice("freerouter/".length);
-    return Object.hasOwn(config.routes, name) ? (config.routes[name] ?? null) : null;
-  }
-  return null;
 }
 
 export function resolveModel(
@@ -92,6 +89,141 @@ export function resolveModel(
   }
 
   return resolveCanonicalModel(db, providers, config, requested, requested);
+}
+
+export interface RoutePlan {
+  requested: string;
+  allowFallback: boolean;
+  candidates: ResolvedModel[];
+  skipped: Array<{ model: string; error: string }>;
+}
+
+export type PrepareRouteResult = { ok: true; value: RoutePlan } | ResolveFailure;
+
+/**
+ * Resolve every usable candidate for a request exactly once. This is the
+ * single resolution pass used by the gateway router, so alias expansion,
+ * disabled filtering, and cooldown checks are not repeated per attempt.
+ */
+export function prepareRoute(
+  db: DatabaseSync,
+  providers: Provider[],
+  config: Config,
+  requested: string,
+): PrepareRouteResult {
+  if (requested === "free/default") {
+    if (!config.default_model) {
+      return {
+        ok: false,
+        code: "model_not_found",
+        message: "No default model set. Run `freerouter use <provider/model>`.",
+      };
+    }
+    return planFromNames(
+      db,
+      providers,
+      config,
+      requested,
+      [config.default_model, ...config.chain],
+      true,
+      "default",
+    );
+  }
+
+  if (requested === "free/auto") {
+    if (config.chain.length === 0) {
+      return {
+        ok: false,
+        code: "model_not_found",
+        message: "No chain configured. Run `freerouter chain set <provider/model>`.",
+      };
+    }
+    return planFromNames(db, providers, config, requested, config.chain, true, "chain");
+  }
+
+  if (requested.startsWith("freerouter/")) {
+    const name = requested.slice("freerouter/".length);
+    const route = Object.hasOwn(config.routes, name) ? config.routes[name] : undefined;
+    if (!route || route.length === 0) {
+      return {
+        ok: false,
+        code: "model_not_found",
+        message: `Custom route "${requested}" is not configured.`,
+      };
+    }
+    return planFromNames(db, providers, config, requested, route, true, "route");
+  }
+
+  if (requested.startsWith("free/")) {
+    return {
+      ok: false,
+      code: "model_not_found",
+      message: `Unknown reserved alias "${requested}".`,
+    };
+  }
+
+  // An explicit model must resolve before fallback is considered, so a typo
+  // never silently routes to the chain.
+  const resolved = resolveCanonicalModel(db, providers, config, requested, requested);
+  if (!resolved.ok) {
+    return resolved;
+  }
+  const names = config.fallback ? [requested, ...config.chain] : [requested];
+  return planFromNames(db, providers, config, requested, names, config.fallback, "explicit");
+}
+
+function planFromNames(
+  db: DatabaseSync,
+  providers: Provider[],
+  config: Config,
+  requested: string,
+  names: string[],
+  allowFallback: boolean,
+  kind: "default" | "chain" | "route" | "explicit",
+): PrepareRouteResult {
+  const unique = [...new Set(names)];
+  const candidates: ResolvedModel[] = [];
+  const skipped: Array<{ model: string; error: string }> = [];
+  let firstFailure: ResolveFailure | undefined;
+  let sawCooling = false;
+
+  for (const name of unique) {
+    const resolved = resolveCanonicalModel(db, providers, config, name, name);
+    if (!resolved.ok) {
+      firstFailure ??= resolved;
+      continue;
+    }
+    const { provider, model } = resolved.value;
+    if (isCoolingDown(db, provider.id, model.model_id)) {
+      sawCooling = true;
+      skipped.push({ model: name, error: "cooling down" });
+      continue;
+    }
+    candidates.push(resolved.value);
+  }
+
+  if (candidates.length === 0 && kind !== "explicit") {
+    if (unique.length === 1 && firstFailure && !sawCooling) {
+      return firstFailure;
+    }
+    return {
+      ok: false,
+      code: "model_not_found",
+      message: noCandidatesMessage(kind, requested),
+    };
+  }
+
+  return { ok: true, value: { requested, allowFallback, candidates, skipped } };
+}
+
+function noCandidatesMessage(kind: "default" | "chain" | "route", requested: string): string {
+  if (kind === "chain") {
+    return `No active, non-cooling models available in chain for "${requested}".`;
+  }
+  if (kind === "route") {
+    return `No active, non-cooling models available for custom route "${requested}".`;
+  }
+  return `No active, non-cooling models available for "${requested}".`;
 }
 
 function resolveFromCandidates(

@@ -33,6 +33,11 @@ export function upsertModels(
         active = 1
     `);
 
+    // Mark every cached model for this provider inactive first, then let the
+    // upsert below reactivate the ones still present. This keeps the parameter
+    // count constant instead of one placeholder per model.
+    db.prepare("UPDATE models SET active = 0 WHERE provider = ?").run(provider);
+
     for (const model of models) {
       upsert.run(
         provider,
@@ -41,15 +46,6 @@ export function upsertModels(
         model.supportsTools === null ? null : model.supportsTools ? 1 : 0,
         syncedAt,
       );
-    }
-
-    if (models.length === 0) {
-      db.prepare("UPDATE models SET active = 0 WHERE provider = ?").run(provider);
-    } else {
-      const placeholders = models.map(() => "?").join(", ");
-      db.prepare(
-        `UPDATE models SET active = 0 WHERE provider = ? AND model_id NOT IN (${placeholders})`,
-      ).run(provider, ...models.map((model) => model.id));
     }
 
     db.exec("COMMIT");

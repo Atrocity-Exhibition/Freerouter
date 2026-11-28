@@ -27,6 +27,7 @@ import {
   toggleFallback,
   toggleModelDisabled,
   toggleProviderDisabled,
+  unsavedChangeCount,
 } from "../../setup/state";
 import { openDatabase } from "../../store/db";
 import { listModels, type ModelRow } from "../../store/models";
@@ -143,7 +144,10 @@ export async function selectWithArrows<T>(
   source.resume();
   try {
     const result = await clack.select({
-      message: options.message,
+      message:
+        options.backValue !== undefined
+          ? `${options.message}  ← back • →/enter select`
+          : options.message,
       options: options.options as never,
       input: proxy,
       output,
@@ -262,9 +266,15 @@ async function autoSyncProvider(
     const allModels = await fetchModelsFn({ provider, apiKey });
     const freeModels = allModels.filter((model) => isFreeModel(model, provider.free_rule));
     stageProviderModels(state, provider.id, freeModels);
+    const preview = freeModels
+      .slice(0, 6)
+      .map((model) => model.id)
+      .join(", ");
+    const more = freeModels.length > 6 ? `, +${freeModels.length - 6} more` : "";
+    const listed = freeModels.length > 0 ? `: ${preview}${more}` : "";
     pushNotice(screen, {
       kind: "note",
-      message: `Synced ${freeModels.length} free / ${allModels.length} models for ${provider.id} (saved on Save and exit).`,
+      message: `Synced ${freeModels.length} free / ${allModels.length} models for ${provider.id}${listed} (saved on Save and exit).`,
       title: provider.id,
     });
   } catch (error) {
@@ -273,6 +283,16 @@ async function autoSyncProvider(
       message: `Auto-sync for ${provider.id} failed: ${errorMessage(error)}`,
     });
   }
+}
+
+function setupProviderKey(state: SetupState, provider: Provider): string | undefined {
+  if (provider.key_env && process.env[provider.key_env]) {
+    return process.env[provider.key_env];
+  }
+  const staged = state.stagedKeys.get(provider.id);
+  if (staged?.action === "set") return staged.key;
+  if (staged?.action === "delete") return undefined;
+  return state.storedKeys.get(provider.id)?.key;
 }
 
 function formatKeyHint(state: SetupState, provider: Provider): string {
@@ -503,7 +523,7 @@ async function manageSingleProviderFlow(
     }
     renderMenuScreen(prompts, screen);
 
-    const action = await prompts.select<"toggle" | "key" | "remove" | "back">({
+    const action = await prompts.select<"toggle" | "key" | "sync" | "remove" | "back">({
       message: `Manage provider: ${provider.id} (${provider.name})`,
       backValue: "back",
       options: [
@@ -518,6 +538,11 @@ async function manageSingleProviderFlow(
           hint: formatKeyHint(state, provider),
         },
         {
+          value: "sync",
+          label: "Sync models now",
+          hint: "re-fetch free models with the current key",
+        },
+        {
           value: "remove",
           label: "Remove provider",
           hint: "disable locally or delete stored key/override",
@@ -530,6 +555,20 @@ async function manageSingleProviderFlow(
 
     if (action === "toggle") {
       toggleProviderDisabled(state, provider.id);
+      continue;
+    }
+
+    if (action === "sync") {
+      const apiKey = setupProviderKey(state, provider);
+      if (!apiKey) {
+        pushNotice(screen, {
+          kind: "warn",
+          message: `No key available for ${provider.id}. Set a key first, then sync.`,
+          title: provider.id,
+        });
+        continue;
+      }
+      await autoSyncProvider(state, provider, apiKey, screen, fetchModelsFn);
       continue;
     }
 
@@ -1059,6 +1098,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     ).length;
     const enabledModelCount = activeEnabledModels(state, currentModels).length;
     const routeCount = Object.keys(state.config.routes).length;
+    const pendingChanges = unsavedChangeCount(state);
 
     const choice = await prompts.select<
       "providers" | "models" | "routing" | "fallback" | "compression" | "save" | "cancel"
@@ -1093,12 +1133,15 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
         {
           value: "save",
           label: "Save and exit",
-          hint: hasUnsavedChanges(state) ? "unsaved changes" : "no changes",
+          hint: pendingChanges > 0 ? `modified: ${pendingChanges} change(s)` : "no changes",
         },
         {
           value: "cancel",
           label: "Cancel",
-          hint: "discard unsaved changes",
+          hint:
+            pendingChanges > 0
+              ? `discard ${pendingChanges} unsaved change(s)`
+              : "discard unsaved changes",
         },
       ],
     });
@@ -1175,7 +1218,9 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
         for (const warning of result.warnings) {
           prompts.warn(warning);
         }
-        prompts.outro("Configuration saved.");
+        prompts.outro(
+          "Configuration saved. Restart `freerouter start` if it is running to load the new settings.",
+        );
         return { saved: true, cancelled: false };
       } catch (error) {
         pushNotice(screen, {

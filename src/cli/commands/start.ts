@@ -1,8 +1,10 @@
+import type { DatabaseSync } from "node:sqlite";
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
 import { startGateway } from "../../gateway/server";
 import { resolveProviderKeys } from "../../keys/store";
 import { loadProviders } from "../../registry/load";
+import type { Provider } from "../../registry/schema";
 import { openDatabase } from "../../store/db";
 import { listModels } from "../../store/models";
 import { syncProvider } from "../../sync/sync-provider";
@@ -12,6 +14,56 @@ import { displayHost } from "../../util/net";
 interface StartOptions {
   port?: string;
   bind?: string;
+}
+
+export interface SyncForStartupOptions {
+  log?: (message: string) => void;
+  warn?: (message: string) => void;
+}
+
+/**
+ * Sync every provider that has credentials (or needs none). Providers that
+ * declare a key environment variable but have no resolved key are skipped so
+ * first-run startup does not emit a wall of 401 warnings.
+ */
+export async function syncProvidersForStartup(
+  db: DatabaseSync,
+  providers: Provider[],
+  providerKeys: Map<string, string>,
+  options: SyncForStartupOptions = {},
+): Promise<void> {
+  const log = options.log ?? console.log;
+  const warn = options.warn ?? console.warn;
+
+  for (const provider of providers) {
+    const apiKey = providerKeys.get(provider.id);
+    if (!apiKey && provider.key_env) {
+      log(`${provider.id}: skipped (no key)`);
+      continue;
+    }
+    const result = await syncProvider(db, provider, { apiKey });
+    if (result.ok) {
+      log(`${provider.id}: ${result.free_models} free / ${result.total_models} models`);
+    } else {
+      warn(`warning: ${provider.id} sync failed: ${result.error}`);
+    }
+  }
+}
+
+export function syncIntervalMs(hours: number): number {
+  return Math.max(1, Math.round(hours * 60 * 60 * 1000));
+}
+
+export function startSyncLoop(intervalHours: number, sync: () => Promise<void>): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    void sync().catch((error) => {
+      console.warn(
+        `warning: scheduled sync failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }, syncIntervalMs(intervalHours));
+  timer.unref();
+  return timer;
 }
 
 export function startCommand(): Command {
@@ -44,22 +96,14 @@ export function startCommand(): Command {
       );
 
       const db = openDatabase();
-      if (listModels(db).length === 0) {
+      let cachedCount = listModels(db).length;
+      if (cachedCount === 0) {
         console.log("Cache is empty; syncing providers...");
-        for (const provider of providers) {
-          const apiKey = providerKeys.get(provider.id);
-          const result = await syncProvider(db, provider, { apiKey });
-          if (result.ok) {
-            console.log(
-              `${provider.id}: ${result.free_models} free / ${result.total_models} models`,
-            );
-          } else {
-            console.warn(`warning: ${provider.id} sync failed: ${result.error}`);
-          }
-        }
+        await syncProvidersForStartup(db, providers, providerKeys);
+        cachedCount = listModels(db).length;
       }
 
-      if (listModels(db).length === 0) {
+      if (cachedCount === 0) {
         console.warn(
           "warning: no free models cached. Set a provider key and run `freerouter sync`.",
         );
@@ -80,7 +124,21 @@ export function startCommand(): Command {
         },
       });
 
+      const syncTimer = startSyncLoop(config.sync_interval_hours, async () => {
+        await syncProvidersForStartup(db, providers, providerKeys, {
+          log: () => {},
+          warn: console.warn,
+        });
+      });
+
+      let shuttingDown = false;
       const shutdown = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        clearInterval(syncTimer);
+        if ("closeAllConnections" in server && typeof server.closeAllConnections === "function") {
+          server.closeAllConnections();
+        }
         server.close(() => {
           db.close();
           process.exit(0);
@@ -90,6 +148,7 @@ export function startCommand(): Command {
       process.once("SIGTERM", shutdown);
 
       server.on("error", (error) => {
+        clearInterval(syncTimer);
         console.error(`error: ${error.message}`);
         db.close();
         process.exitCode = 1;

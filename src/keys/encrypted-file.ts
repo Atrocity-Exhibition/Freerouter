@@ -1,8 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile, stat } from "node:fs/promises";
 import { z } from "zod";
 import { keysPath } from "../config/paths";
+import { atomicWriteFile } from "../util/atomic-write";
 import { FreerouterError } from "../util/errors";
 
 const SCRYPT_N = 16_384;
@@ -131,10 +131,7 @@ export async function writeEncryptedFile(keys: KeyMap, passphrase: string): Prom
     data: ciphertext.toString("base64"),
   };
 
-  await mkdir(dirname(keysPath()), { recursive: true });
-  const temporary = `${keysPath()}.${process.pid}.tmp`;
-  await writeFile(temporary, JSON.stringify(file, null, 2), { encoding: "utf8", mode: 0o600 });
-  await rename(temporary, keysPath());
+  await atomicWriteFile(keysPath(), JSON.stringify(file, null, 2));
 }
 
 function deriveKey(passphrase: string, salt: Buffer): Buffer {

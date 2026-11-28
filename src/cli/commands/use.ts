@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { loadConfig, writeConfig } from "../../config/load";
-import { resolveModel } from "../../gateway/resolve";
+import { isCanonicalModelId, resolveModel } from "../../gateway/resolve";
 import { loadProviders } from "../../registry/load";
 import { openDatabase } from "../../store/db";
 import { FreerouterError } from "../../util/errors";
@@ -11,6 +11,12 @@ export function useCommand(): Command {
     .argument("<model>", "model as provider/model")
     .option("--json", "print machine-readable output")
     .action(async (requested: string, options: { json?: boolean }) => {
+      if (!isCanonicalModelId(requested)) {
+        throw new FreerouterError(
+          `Default model must be a provider/model value, not an alias: "${requested}".`,
+          2,
+        );
+      }
       const config = await loadConfig();
       const { providers } = await loadProviders();
       const db = openDatabase();

@@ -7,9 +7,10 @@ import { openDatabase } from "../../store/db";
 export function providersCommand(): Command {
   return new Command("providers")
     .description("List configured providers")
+    .option("--enabled", "only providers enabled in config")
     .option("--json", "print machine-readable output")
-    .action(async (options: { json?: boolean }) => {
-      await loadConfig();
+    .action(async (options: { enabled?: boolean; json?: boolean }) => {
+      const config = await loadConfig();
       const { providers, warnings } = await loadProviders();
       const resolved = await resolveProviderKeys(providers, { allowPrompt: !options.json });
 
@@ -37,10 +38,12 @@ export function providersCommand(): Command {
         key_present: resolved.has(provider.id),
         key_source: resolved.get(provider.id)?.source ?? null,
         last_sync: lastSyncByProvider.get(provider.id) ?? null,
+        disabled: config.disabled_providers.includes(provider.id),
       }));
+      const visible = options.enabled ? output.filter((provider) => !provider.disabled) : output;
 
       if (options.json) {
-        console.log(JSON.stringify({ providers: output, warnings }, null, 2));
+        console.log(JSON.stringify({ providers: visible, warnings }, null, 2));
         return;
       }
 
@@ -48,12 +51,12 @@ export function providersCommand(): Command {
         console.warn(`warning: ${warning}`);
       }
 
-      if (output.length === 0) {
+      if (visible.length === 0) {
         console.log("No providers configured.");
         return;
       }
 
-      for (const provider of output) {
+      for (const provider of visible) {
         const entry = resolved.get(provider.id);
         const key = entry
           ? `key=${entry.source}`
@@ -62,7 +65,10 @@ export function providersCommand(): Command {
             : "key=not-required";
         const sync = provider.last_sync ? `last_sync=${provider.last_sync}` : "last_sync=never";
         const signup = provider.signup_url ? `signup=${provider.signup_url}` : "";
-        console.log([provider.id, provider.name, key, sync, signup].filter(Boolean).join("  "));
+        const disabled = provider.disabled ? "[disabled]" : "";
+        console.log(
+          [provider.id, provider.name, key, sync, signup, disabled].filter(Boolean).join("  "),
+        );
       }
     });
 }

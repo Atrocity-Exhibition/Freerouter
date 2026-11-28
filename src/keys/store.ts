@@ -171,6 +171,29 @@ export function maskKey(key: string): string {
   return key.length <= 4 ? "****" : `****${key.slice(-4)}`;
 }
 
+/**
+ * Whether any provider key is configured through the environment, the OS
+ * keychain, or keys.enc. A locked keys.enc counts as configured because a
+ * passphrase exists but was not supplied.
+ */
+export async function hasConfiguredKeys(providers: ProviderKeyInfo[]): Promise<boolean> {
+  if (providers.some((provider) => provider.key_env && process.env[provider.key_env])) {
+    return true;
+  }
+  try {
+    const stored = await readStoredKeys(
+      providers.map((provider) => provider.id),
+      { allowPrompt: false },
+    );
+    if (stored.size > 0) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return encryptedFileExists();
+}
+
 export async function applyStagedKeyChanges(
   changes: Map<string, StagedKeyChange>,
 ): Promise<{ applied: string[]; rollback: () => Promise<void> }> {

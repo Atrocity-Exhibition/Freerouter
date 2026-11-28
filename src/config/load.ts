@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { parse, stringify } from "yaml";
+import { atomicWriteFile } from "../util/atomic-write";
 import { ConfigNotFoundError } from "../util/errors";
 import { configPath, freerouterHome, logsDir, providersDir } from "./paths";
 import { type Config, configSchema, createDefaultConfig } from "./schema";
@@ -20,18 +20,7 @@ export async function loadConfig(): Promise<Config> {
 
 export async function writeConfig(config: Config): Promise<void> {
   const validated = configSchema.parse(config);
-  const home = freerouterHome();
-  const target = configPath();
-  const tmpPath = `${target}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
-  await mkdir(home, { recursive: true });
-  try {
-    await writeFile(tmpPath, stringify(validated), { encoding: "utf8", mode: 0o600 });
-    await chmod(tmpPath, 0o600);
-    await rename(tmpPath, target);
-  } catch (error) {
-    await rm(tmpPath, { force: true });
-    throw error;
-  }
+  await atomicWriteFile(configPath(), stringify(validated));
 }
 
 export interface InitResult {

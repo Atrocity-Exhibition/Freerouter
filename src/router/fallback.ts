@@ -7,7 +7,7 @@ import {
   UpstreamTimeoutError,
 } from "../gateway/chat";
 import type { OpenAiErrorStatus } from "../gateway/errors";
-import { getRouteCandidates, resolveModel } from "../gateway/resolve";
+import { prepareRoute } from "../gateway/resolve";
 import type { Provider } from "../registry/schema";
 import { isCoolingDown, parseRetryAfter, setCooldown } from "../store/cooldowns";
 import { markModelInactive } from "../store/models";
@@ -39,33 +39,46 @@ export type RouteResult =
       code: string;
       message: string;
       response?: Response;
-      tried: Array<{ model: string; status?: number; error: string }>;
+      tried?: Array<{ model: string; status?: number; error: string }>;
     };
 
 export async function routeChatCompletion(options: RouteOptions): Promise<RouteResult> {
-  const candidates = candidateNames(options);
-  const allowFallback =
-    options.requested === "free/auto" ||
-    options.requested === "free/default" ||
-    options.requested.startsWith("freerouter/") ||
-    options.config.fallback;
-  const tried: Array<{ model: string; status?: number; error: string }> = [];
+  const plan = prepareRoute(options.db, options.providers, options.config, options.requested);
+  if (!plan.ok) {
+    return { ok: false, status: 404, code: plan.code, message: plan.message };
+  }
+
+  const { allowFallback, candidates, skipped } = plan.value;
+  const tried: Array<{ model: string; status?: number; error: string }> = [...skipped];
   const invalidProviders = new Set<string>();
 
-  for (const name of candidates) {
-    const resolved = resolveModel(options.db, options.providers, options.config, name);
-    if (!resolved.ok) continue;
-    const { provider, model } = resolved.value;
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      status: 502,
+      code: "all_models_failed",
+      message: "No candidate models are currently available.",
+      tried,
+    };
+  }
+
+  for (const candidate of candidates) {
+    const { provider, model, canonical } = candidate;
+
+    if (isCoolingDown(options.db, provider.id, model.model_id)) {
+      tried.push({ model: canonical, error: "cooling down" });
+      continue;
+    }
+
     const apiKey = options.providerKeys.get(provider.id);
     if (
       invalidProviders.has(provider.id) ||
-      (apiKey !== undefined && options.invalidProviderKeys?.get(provider.id) === apiKey) ||
-      isCoolingDown(options.db, provider.id, model.model_id)
+      (apiKey !== undefined && options.invalidProviderKeys?.get(provider.id) === apiKey)
     ) {
       continue;
     }
     if (!apiKey) {
-      tried.push({ model: name, error: "provider key missing" });
+      tried.push({ model: canonical, error: "provider key missing" });
       if (!allowFallback) {
         return {
           ok: false,
@@ -101,8 +114,10 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
           status: error instanceof UpstreamTimeoutError ? 504 : 502,
           latencyMs: Date.now() - attemptStartedAt,
         });
-        tried.push({ model: name, error: errorMessage(error) });
-        if (transient && attempt === 0) continue;
+        if (transient && attempt === 0) {
+          continue;
+        }
+        tried.push({ model: canonical, error: errorMessage(error) });
         if (error instanceof UpstreamTimeoutError || error instanceof UpstreamError) {
           setCooldown(options.db, provider.id, model.model_id, 30, "upstream_error");
         }
@@ -128,7 +143,11 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
         return { ok: true, value: result };
       }
       const status = result.response.status;
-      tried.push({ model: name, status, error: `upstream returned ${status}` });
+      if (status >= 500 && status <= 599 && attempt === 0) {
+        if (result.response.body) await result.response.body.cancel();
+        continue;
+      }
+      tried.push({ model: canonical, status, error: `upstream returned ${status}` });
       if (status === 401 || status === 403) {
         invalidProviders.add(provider.id);
         options.invalidProviderKeys?.set(provider.id, apiKey);
@@ -154,10 +173,6 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
         if (result.response.body) await result.response.body.cancel();
         break;
       }
-      if (status >= 500 && status <= 599 && attempt === 0) {
-        if (result.response.body) await result.response.body.cancel();
-        continue;
-      }
       if (status >= 500 && status <= 599) {
         setCooldown(options.db, provider.id, model.model_id, 30, "upstream_error");
       }
@@ -174,23 +189,4 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
     message: "All candidate models failed.",
     tried,
   };
-}
-
-function candidateNames(options: RouteOptions): string[] {
-  const routeCandidates = getRouteCandidates(options.config, options.requested);
-  const names = routeCandidates
-    ? routeCandidates
-    : options.requested === "free/default" && options.config.default_model
-      ? [options.config.default_model, ...options.config.chain]
-      : options.config.fallback
-        ? [options.requested, ...options.config.chain]
-        : [options.requested];
-  const unique = [...new Set(names)];
-  return unique.filter((name) => {
-    const resolved = resolveModel(options.db, options.providers, options.config, name);
-    return (
-      resolved.ok &&
-      !isCoolingDown(options.db, resolved.value.provider.id, resolved.value.model.model_id)
-    );
-  });
 }

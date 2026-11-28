@@ -462,4 +462,58 @@ describe("gateway", () => {
     });
     expect(protoRoute.status).toBe(404);
   });
+
+  it("returns a clear 404 when free/default is cooling down", async () => {
+    setCooldown(db, "mock", "chat:free", 60, "rate_limit");
+    const app = appFor("http://127.0.0.1:1", { default_model: "mock/chat:free" });
+
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ model: "free/default", messages: [{ role: "user", content: "hi" }] }),
+    });
+
+    expect(response.status).toBe(404);
+    const body = (await response.json()) as { error: { message: string } };
+    expect(body.error.message).toContain("No active, non-cooling models");
+  });
+
+  it("reports alias metadata from the active target model", async () => {
+    const app = appFor("http://127.0.0.1:1", {
+      chain: ["mock/backup:free"],
+      routes: { coding: ["mock/chat:free"] },
+    });
+
+    const response = await app.request("http://localhost/v1/models", { headers: AUTH });
+    const body = (await response.json()) as {
+      data: { id: string; context_length: number | null; supports_tools: boolean }[];
+    };
+
+    const auto = body.data.find((model) => model.id === "free/auto");
+    expect(auto).toMatchObject({ context_length: 8_000, supports_tools: true });
+
+    const route = body.data.find((model) => model.id === "freerouter/coding");
+    expect(route).toMatchObject({ context_length: 8_000, supports_tools: true });
+  });
+
+  it("records a retried model once in the failure details", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(503);
+      res.end(JSON.stringify({ error: "unavailable" }));
+    });
+    const app = appFor(server.url, { chain: ["mock/chat:free"] });
+
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ model: "free/auto", messages: [{ role: "user", content: "hi" }] }),
+    });
+
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as {
+      freerouter: { tried: Array<{ model: string }> };
+    };
+    expect(body.freerouter.tried).toHaveLength(1);
+    expect(body.freerouter.tried[0]?.model).toBe("mock/chat:free");
+  });
 });

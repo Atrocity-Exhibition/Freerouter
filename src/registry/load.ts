@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { providersDir } from "../config/paths";
 import { errorMessage } from "../util/errors";
+import { listProviderYamlFiles } from "./provider-files";
 import { type Provider, providerSchema } from "./schema";
 
 export interface LoadProvidersOptions {
@@ -65,21 +66,7 @@ async function loadDirectory(
   warnings: string[],
   source: "shipped" | "user",
 ): Promise<void> {
-  let entries: string[];
-  try {
-    entries = await readdir(dir);
-  } catch (error) {
-    if (isEnoent(error)) {
-      return;
-    }
-    throw error;
-  }
-
-  for (const entry of entries.sort()) {
-    if (!entry.endsWith(".yaml") && !entry.endsWith(".yml")) {
-      continue;
-    }
-    const path = join(dir, entry);
+  for (const path of await listProviderYamlFiles(dir)) {
     try {
       const parsed = providerSchema.parse(parse(await readFile(path, "utf8")));
       byId.set(parsed.id, parsed);
@@ -88,8 +75,4 @@ async function loadDirectory(
       warnings.push(`Skipping ${source} provider file ${path}: ${errorMessage(error)}`);
     }
   }
-}
-
-function isEnoent(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
 }

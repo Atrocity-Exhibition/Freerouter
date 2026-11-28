@@ -37,7 +37,19 @@ export async function main(argv: string[] = process.argv): Promise<void> {
   program.addCommand(tokenCommand());
   program.addCommand(statusCommand());
 
+  program.addHelpText(
+    "after",
+    "\nRun `freerouter setup` to configure providers and keys interactively.",
+  );
+
   try {
+    // Bare `freerouter` in a terminal drops straight into the setup wizard;
+    // non-interactive invocations keep the usual help output.
+    const noArgs = argv.length <= 2;
+    if (noArgs && process.stdin.isTTY && process.stdout.isTTY) {
+      await program.parseAsync([argv[0] ?? "node", argv[1] ?? "freerouter", "setup"]);
+      return;
+    }
     await program.parseAsync(argv);
   } catch (error) {
     if (error instanceof CommanderError) {

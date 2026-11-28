@@ -13,7 +13,10 @@ export function tokenCommand(): Command {
       const gateway_token = generateGatewayToken();
       await writeConfig({ ...config, gateway_token });
       if (options.json) console.log(JSON.stringify({ gateway_token }, null, 2));
-      else console.log(`Gateway token rotated: ${gateway_token}`);
+      else
+        console.log(
+          `Gateway token rotated: ${gateway_token}\nRestart \`freerouter start\` if it is running to use the new token.`,
+        );
     });
   return command;
 }

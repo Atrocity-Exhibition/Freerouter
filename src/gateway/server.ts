@@ -6,15 +6,14 @@ import { Hono } from "hono";
 import type { Config } from "../config/schema";
 import type { Provider } from "../registry/schema";
 import { routeChatCompletion } from "../router/fallback";
-import { isCoolingDown } from "../store/cooldowns";
 import { listModels } from "../store/models";
 import { recordUsage } from "../store/usage";
 import { errorMessage } from "../util/errors";
-import { logRequest } from "../util/logger";
+import { logRequest, type RequestLog } from "../util/logger";
 import { VERSION } from "../version";
 import { gatewayAuth } from "./auth";
 import { openAiError } from "./errors";
-import { isModelEnabled, resolveModel } from "./resolve";
+import { isModelEnabled, prepareRoute } from "./resolve";
 
 export interface GatewayContext {
   config: Config;
@@ -50,49 +49,36 @@ export function createGatewayApp(context: GatewayContext): Hono {
       supports_tools: row.supports_tools === 1,
     }));
 
-    const activeIds = new Set(data.map((model) => model.id));
-    if (context.config.default_model && activeIds.has(context.config.default_model)) {
-      data.push({
-        id: "free/default",
+    const aliasEntry = (id: string): (typeof data)[number] | undefined => {
+      const plan = prepareRoute(context.db, context.providers, context.config, id);
+      if (!plan.ok) return undefined;
+      const target = plan.value.candidates[0];
+      if (!target) return undefined;
+      return {
+        id,
         object: "model",
         created: 0,
         owned_by: "freerouter",
-        context_length: null,
-        supports_tools: false,
-      });
+        context_length: target.model.context_length,
+        supports_tools: target.model.supports_tools === 1,
+      };
+    };
+
+    const defaultAlias = context.config.default_model ? aliasEntry("free/default") : undefined;
+    if (defaultAlias) {
+      data.push(defaultAlias);
     }
 
-    const hasAvailableCandidate = (candidates: string[]) =>
-      candidates.some((candidate) => {
-        const slash = candidate.indexOf("/");
-        return (
-          slash > 0 &&
-          activeIds.has(candidate) &&
-          !isCoolingDown(context.db, candidate.slice(0, slash), candidate.slice(slash + 1))
-        );
-      });
-
-    if (hasAvailableCandidate(context.config.chain)) {
-      data.push({
-        id: "free/auto",
-        object: "model",
-        created: 0,
-        owned_by: "freerouter",
-        context_length: null,
-        supports_tools: false,
-      });
+    const autoAlias = context.config.chain.length > 0 ? aliasEntry("free/auto") : undefined;
+    if (autoAlias) {
+      data.push(autoAlias);
     }
 
     for (const [name, candidates] of Object.entries(context.config.routes)) {
-      if (hasAvailableCandidate(candidates)) {
-        data.push({
-          id: `freerouter/${name}`,
-          object: "model",
-          created: 0,
-          owned_by: "freerouter",
-          context_length: null,
-          supports_tools: false,
-        });
+      if (candidates.length === 0) continue;
+      const alias = aliasEntry(`freerouter/${name}`);
+      if (alias) {
+        data.push(alias);
       }
     }
 
@@ -120,8 +106,6 @@ export function createGatewayApp(context: GatewayContext): Hono {
     const requestId = randomUUID();
     const stream = body.stream === true;
     try {
-      const resolved = resolveModel(context.db, context.providers, context.config, requested);
-      if (!resolved.ok) return openAiError(c, 404, resolved.code, resolved.message);
       const result = await routeChatCompletion({
         db: context.db,
         providers: context.providers,
@@ -142,7 +126,7 @@ export function createGatewayApp(context: GatewayContext): Hono {
       });
 
       if (!result.ok) {
-        void logRequest({
+        logRequestSafe({
           requestId,
           method: "POST",
           path: "/v1/chat/completions",
@@ -150,13 +134,18 @@ export function createGatewayApp(context: GatewayContext): Hono {
           status: result.status,
           latency_ms: Date.now() - startedAt,
         });
-        return openAiError(c, result.status, result.code, result.message, "api_error", {
-          tried: result.tried,
-        });
+        return openAiError(
+          c,
+          result.status,
+          result.code,
+          result.message,
+          "api_error",
+          result.tried ? { tried: result.tried } : undefined,
+        );
       }
       const { response, model: answeredModel } = result.value;
       const slash = answeredModel.indexOf("/");
-      void logRequest({
+      logRequestSafe({
         requestId,
         method: "POST",
         path: "/v1/chat/completions",
@@ -174,7 +163,7 @@ export function createGatewayApp(context: GatewayContext): Hono {
         return new Response(null, { status: 499 });
       }
       const timeout = error instanceof Error && error.name === "UpstreamTimeoutError";
-      void logRequest({
+      logRequestSafe({
         requestId,
         method: "POST",
         path: "/v1/chat/completions",
@@ -233,4 +222,10 @@ function relayHeaders(upstream: Response, model: string, stream: boolean, ok: bo
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function logRequestSafe(entry: RequestLog): void {
+  void logRequest(entry).catch((error) => {
+    console.error(`warning: could not write request log: ${errorMessage(error)}`);
+  });
 }

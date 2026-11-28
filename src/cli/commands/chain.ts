@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { loadConfig, writeConfig } from "../../config/load";
-import { resolveModel } from "../../gateway/resolve";
+import { isCanonicalModelId, resolveModel } from "../../gateway/resolve";
 import { loadProviders } from "../../registry/load";
 import { getActiveCooldowns } from "../../store/cooldowns";
 import { openDatabase } from "../../store/db";
@@ -18,9 +18,9 @@ export function chainCommand(): Command {
       const db = openDatabase();
       try {
         for (const model of models) {
-          if (model === "free/auto" || model === "free/default" || !model.includes("/")) {
+          if (!isCanonicalModelId(model)) {
             throw new FreerouterError(
-              `Chain entries must be provider/model values: "${model}".`,
+              `Chain entries must be provider/model values, not aliases: "${model}".`,
               2,
             );
           }
