@@ -12,7 +12,7 @@ export function providersCommand(): Command {
     .action(async (options: { enabled?: boolean; json?: boolean }) => {
       const config = await loadConfig();
       const { providers, warnings } = await loadProviders();
-      const resolved = await resolveProviderKeys(providers, { allowPrompt: !options.json });
+      const resolved = await resolveProviderKeys(providers);
 
       const db = openDatabase();
       let lastSyncByProvider: Map<string, string>;

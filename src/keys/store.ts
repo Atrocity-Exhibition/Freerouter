@@ -1,10 +1,8 @@
 import { rm } from "node:fs/promises";
 import { keysPath } from "../config/paths";
 import type { Provider } from "../registry/schema";
-import type { KeyMap } from "./encrypted-file";
-import { encryptedFileExists, readEncryptedFile, writeEncryptedFile } from "./encrypted-file";
+import { type KeyMap, keyFileExists, readKeyFile, writeKeyFile } from "./key-file";
 import { keychainAvailable, keychainDelete, keychainGet, keychainSet } from "./keychain";
-import { getPassphraseForCreate, getPassphraseForRead } from "./prompt";
 
 export type StagedKeyChange = { action: "set"; key: string } | { action: "delete" };
 
@@ -21,14 +19,9 @@ export interface ResolvedKey {
   source: KeySource;
 }
 
-export interface KeyOptions {
-  allowPrompt?: boolean;
-}
-
 interface FileStoragePlan {
   kind: "file";
   keys: KeyMap;
-  passphrase: string;
 }
 
 export type KeyStoragePlan = { kind: "keychain" } | FileStoragePlan;
@@ -39,10 +32,7 @@ function keychainAllowed(): boolean {
   return process.env.FREEROUTER_KEY_STORE !== "file";
 }
 
-export async function readStoredKeys(
-  providerIds: string[],
-  options: KeyOptions = {},
-): Promise<Map<string, StoredKey>> {
+export async function readStoredKeys(providerIds: string[]): Promise<Map<string, StoredKey>> {
   const result = new Map<string, StoredKey>();
   const missing: string[] = [];
 
@@ -59,11 +49,11 @@ export async function readStoredKeys(
     }
   }
 
-  if (missing.length === 0 || !(await encryptedFileExists())) {
+  if (missing.length === 0 || !(await keyFileExists())) {
     return result;
   }
 
-  const keys = await readEncryptedFile(await getPassphraseForRead(options.allowPrompt));
+  const keys = await readKeyFile();
   for (const providerId of missing) {
     const key = keys[providerId];
     if (key) {
@@ -78,17 +68,10 @@ export async function setStoredKey(providerId: string, key: string): Promise<Sto
 }
 
 async function prepareFileStorage(): Promise<FileStoragePlan> {
-  const exists = await encryptedFileExists();
-  const passphrase = exists ? await getPassphraseForRead() : await getPassphraseForCreate();
-  const keys = exists ? await readEncryptedFile(passphrase) : {};
-  return { kind: "file", keys, passphrase };
+  const keys = (await keyFileExists()) ? await readKeyFile() : {};
+  return { kind: "file", keys };
 }
 
-/**
- * Resolve the storage backend and unlock the encrypted file before asking for
- * the provider secret. A wrong passphrase then fails before the user types a
- * key.
- */
 export async function prepareKeyStorage(): Promise<KeyStoragePlan> {
   if (keychainAllowed() && keychainAvailable()) {
     return { kind: "keychain" };
@@ -106,15 +89,15 @@ export async function setPreparedKey(
       return "keychain";
     }
     // The keychain became unavailable after the preflight. Fall back to the
-    // encrypted file rather than losing the key.
+    // local key file rather than losing the key.
     const filePlan = await prepareFileStorage();
     filePlan.keys[providerId] = key;
-    await writeEncryptedFile(filePlan.keys, filePlan.passphrase);
+    await writeKeyFile(filePlan.keys);
     return "file";
   }
 
   plan.keys[providerId] = key;
-  await writeEncryptedFile(plan.keys, plan.passphrase);
+  await writeKeyFile(plan.keys);
   return "file";
 }
 
@@ -124,12 +107,11 @@ export async function deleteStoredKey(
   const removedKeychain = keychainAllowed() ? keychainDelete(providerId) : false;
   let removedFile = false;
 
-  if (await encryptedFileExists()) {
-    const passphrase = await getPassphraseForRead();
-    const keys = await readEncryptedFile(passphrase);
+  if (await keyFileExists()) {
+    const keys = await readKeyFile();
     if (Object.hasOwn(keys, providerId)) {
       delete keys[providerId];
-      await writeEncryptedFile(keys, passphrase);
+      await writeKeyFile(keys);
       removedFile = true;
     }
   }
@@ -139,17 +121,13 @@ export async function deleteStoredKey(
 
 export async function resolveProviderKeys(
   providers: ProviderKeyInfo[],
-  options: KeyOptions = {},
 ): Promise<Map<string, ResolvedKey>> {
   const withoutEnv = providers.filter(
     (provider) => !(provider.key_env && process.env[provider.key_env]),
   );
   const stored =
     withoutEnv.length > 0
-      ? await readStoredKeys(
-          withoutEnv.map((provider) => provider.id),
-          options,
-        )
+      ? await readStoredKeys(withoutEnv.map((provider) => provider.id))
       : new Map<string, StoredKey>();
 
   const result = new Map<string, ResolvedKey>();
@@ -173,25 +151,21 @@ export function maskKey(key: string): string {
 
 /**
  * Whether any provider key is configured through the environment, the OS
- * keychain, or keys.enc. A locked keys.enc counts as configured because a
- * passphrase exists but was not supplied.
+ * keychain, or the local key file.
  */
 export async function hasConfiguredKeys(providers: ProviderKeyInfo[]): Promise<boolean> {
   if (providers.some((provider) => provider.key_env && process.env[provider.key_env])) {
     return true;
   }
   try {
-    const stored = await readStoredKeys(
-      providers.map((provider) => provider.id),
-      { allowPrompt: false },
-    );
+    const stored = await readStoredKeys(providers.map((provider) => provider.id));
     if (stored.size > 0) {
       return true;
     }
   } catch {
     return true;
   }
-  return encryptedFileExists();
+  return keyFileExists();
 }
 
 export async function applyStagedKeyChanges(
@@ -205,20 +179,14 @@ export async function applyStagedKeyChanges(
   }
 
   const useKeychain = keychainAllowed() && keychainAvailable();
-  const hasSet = Array.from(changes.values()).some((change) => change.action === "set");
-  const fileExists = await encryptedFileExists();
+  const fileExists = await keyFileExists();
 
-  let passphrase: string | undefined;
   let fileKeys: KeyMap | undefined;
   let prevFileKeys: KeyMap | undefined;
 
   if (fileExists) {
-    passphrase = await getPassphraseForRead();
-    fileKeys = await readEncryptedFile(passphrase);
+    fileKeys = await readKeyFile();
     prevFileKeys = { ...fileKeys };
-  } else if (hasSet && !useKeychain) {
-    passphrase = await getPassphraseForCreate();
-    fileKeys = {};
   }
 
   const prevKeychainValues = new Map<string, string | undefined>();
@@ -231,17 +199,16 @@ export async function applyStagedKeyChanges(
   const applied: string[] = [];
   let fileMutated = false;
 
-  const ensureFilePlan = async (): Promise<{ keys: KeyMap; passphrase: string }> => {
-    if (fileKeys && passphrase) {
-      return { keys: fileKeys, passphrase };
+  const ensureFileKeys = async (): Promise<KeyMap> => {
+    if (fileKeys) {
+      return fileKeys;
     }
-    const exists = await encryptedFileExists();
-    passphrase = exists ? await getPassphraseForRead() : await getPassphraseForCreate();
-    fileKeys = exists ? await readEncryptedFile(passphrase) : {};
+    const exists = await keyFileExists();
+    fileKeys = exists ? await readKeyFile() : {};
     if (exists && !prevFileKeys) {
       prevFileKeys = { ...fileKeys };
     }
-    return { keys: fileKeys, passphrase };
+    return fileKeys;
   };
 
   try {
@@ -253,8 +220,8 @@ export async function applyStagedKeyChanges(
             fileMutated = true;
           }
         } else {
-          const plan = await ensureFilePlan();
-          plan.keys[providerId] = change.key;
+          const keys = await ensureFileKeys();
+          keys[providerId] = change.key;
           fileMutated = true;
         }
       } else {
@@ -269,18 +236,18 @@ export async function applyStagedKeyChanges(
       applied.push(providerId);
     }
 
-    if (fileMutated && fileKeys && passphrase) {
-      await writeEncryptedFile(fileKeys, passphrase);
+    if (fileMutated && fileKeys) {
+      await writeKeyFile(fileKeys);
     }
   } catch (error) {
-    await rollbackChanges(prevKeychainValues, prevFileKeys, fileMutated, fileExists, passphrase);
+    await rollbackChanges(prevKeychainValues, prevFileKeys, fileMutated, fileExists);
     throw error;
   }
 
   return {
     applied,
     rollback: async () => {
-      await rollbackChanges(prevKeychainValues, prevFileKeys, fileMutated, fileExists, passphrase);
+      await rollbackChanges(prevKeychainValues, prevFileKeys, fileMutated, fileExists);
     },
   };
 }
@@ -290,7 +257,6 @@ async function rollbackChanges(
   prevFileKeys: KeyMap | undefined,
   fileMutated: boolean,
   fileExistedBefore: boolean,
-  passphrase: string | undefined,
 ): Promise<void> {
   if (keychainAllowed()) {
     for (const [providerId, prevValue] of prevKeychainValues.entries()) {
@@ -306,8 +272,8 @@ async function rollbackChanges(
     return;
   }
 
-  if (fileExistedBefore && prevFileKeys && passphrase) {
-    await writeEncryptedFile(prevFileKeys, passphrase);
+  if (fileExistedBefore && prevFileKeys) {
+    await writeKeyFile(prevFileKeys);
   } else if (!fileExistedBefore) {
     await rm(keysPath(), { force: true });
   }

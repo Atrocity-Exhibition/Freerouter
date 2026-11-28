@@ -47,13 +47,11 @@ beforeEach(async () => {
   userDir = join(home, "providers");
   process.env.FREEROUTER_HOME = home;
   process.env.FREEROUTER_KEY_STORE = "file";
-  process.env.FREEROUTER_PASSPHRASE = "test-passphrase";
 });
 
 afterEach(async () => {
   delete process.env.FREEROUTER_HOME;
   delete process.env.FREEROUTER_KEY_STORE;
-  delete process.env.FREEROUTER_PASSPHRASE;
   await rm(home, { recursive: true, force: true });
 });
 
@@ -92,7 +90,7 @@ describe("setup state and commit", () => {
 
     // Cancellation: disk remains completely unchanged before commitSetupState.
     expect(await loadConfig()).toEqual(initial);
-    expect(existsSync(join(home, "keys.enc"))).toBe(false);
+    expect(existsSync(join(home, "keys.json"))).toBe(false);
     expect(existsSync(join(userDir, "mycustom.yaml"))).toBe(false);
 
     // Now delete named route and verify commit persists remaining changes.
@@ -202,7 +200,7 @@ describe("setup state and commit", () => {
     );
 
     await expect(commitSetupState(state, { userDir })).rejects.toThrow("reserved");
-    expect(existsSync(join(home, "keys.enc"))).toBe(false);
+    expect(existsSync(join(home, "keys.json"))).toBe(false);
     expect(existsSync(join(userDir, "freerouter.yaml"))).toBe(false);
   });
 

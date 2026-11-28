@@ -6,7 +6,7 @@ Gateway M4 reliability + key storage + interactive setup. Implemented: `init`,
 `setup`, `providers`, `sync`, `models`, `start`, `env`, `use`, `test`,
 `chain set|show|clear`, `status`, `token rotate`, `key set|rm|list`, provider
 schema/override, SQLite cache, persistent cooldowns and usage tracking,
-OS-keychain/encrypted key storage, metadata-only request logs, fallback routing,
+OS-keychain/local key-file storage, metadata-only request logs, fallback routing,
 custom named routes (`freerouter/<name>`), global disabled providers/models,
 and the gateway routes `/health`, `/v1/models`, `/v1/chat/completions`.
 Embeddings and prompt/response compression remain unimplemented. Do not claim
@@ -26,12 +26,11 @@ non-OpenAI providers, and no dashboard.
   token required.
 - No telemetry. Outbound traffic goes only to configured provider `base_url`s.
 - All state lives under `~/.freerouter/`: `config.yaml`, `providers/`,
-  `keys.enc`, `cache.db`, `logs/`. Never commit keys or user data; never write
+  `keys.json`, `cache.db`, `logs/`. Never commit keys or user data; never write
   keys to config or logs; mask keys to the last four characters.
 - Provider keys live in the OS keychain when available, otherwise in
-  `keys.enc` encrypted with scrypt + AES-256-GCM. `keys.enc` is mode `0600`.
-  `FREEROUTER_PASSPHRASE` supports non-interactive use; `FREEROUTER_KEY_STORE=file`
-  forces the encrypted file.
+  `keys.json` (mode `0600`, atomically written). `FREEROUTER_KEY_STORE=file`
+  forces the file backend. There is no passphrase and no encryption at rest.
 - Never log prompts or responses, only metadata.
 - Every list command supports `--json`.
 - Exit codes: `0` success, `1` general error, `2` bad arguments, `3` missing
@@ -75,7 +74,7 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 - `src/registry/` — provider schema, loader, free rules, provider auth
 - `src/sync/` — fetch/normalize provider models
 - `src/store/` — `node:sqlite` DB, migrations, model queries
-- `src/keys/` — keychain/encrypted-file storage, passphrase prompts, resolution
+- `src/keys/` — keychain/local-file storage and secret prompting
 - `src/gateway/` — Hono app, auth, model resolution, chat forwarding
 - `providers/` — shipped provider YAML at package root (not `src/providers/`)
 - `test/` — fixtures, mock upstream, unit + integration tests
@@ -146,7 +145,7 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 - A model missing from a resync is marked inactive, never deleted. This keeps
   favorites and chains intact through temporary provider outages.
 - M3 reads provider keys from `key_env` first, then the OS keychain or
-  `keys.enc`. `providers` reports `env`, `keychain`, `file`, or `missing`.
+  `keys.json`. `providers` reports `env`, `keychain`, `file`, or `missing`.
 - `gateway start` preloads keys once; per-request gateway code never prompts.
 - `start` syncs when the cache is empty, skips providers whose `key_env` is
   unset, and resyncs every `sync_interval_hours` while running. Config, token,
@@ -166,14 +165,12 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   four characters; `key rm` removes the stored entry.
 - OS keychain: `@napi-rs/keyring` (macOS Keychain, Windows Credential Manager,
   Linux Secret Service). Linux requires Secret Service; if unavailable, fall
-  back to `keys.enc` (no kernel keyutils, so keys persist).
-- `keys.enc`: versioned JSON, scrypt (N=16384, r=8, p=1) + AES-256-GCM, mode
-  `0600`. Passphrase is prompted when creating/reading; set
-  `FREEROUTER_PASSPHRASE` for non-interactive or `--json` use. One passphrase
-  protects the whole file, not one per provider.
-- `key set` unlocks/creates the file before asking for the API key, so a wrong
-  passphrase fails before the secret is typed. The decryption error includes the
-  command to move a stale file aside.
+  back to the local key file (no kernel keyutils, so keys persist).
+- `keys.json`: versioned JSON (`{"version":1,"keys":{...}}`) written atomically
+  with mode `0600`. There is no passphrase and no encryption; file permissions
+  are the only protection. `FREEROUTER_KEY_STORE=file` forces this backend.
+- A legacy `keys.enc` is never read. Commands that touch keys warn once and ask
+  the user to re-enter keys and remove the old file.
 
 ## Routing and streaming
 
@@ -235,8 +232,7 @@ non-zero if every provider fails.
 - Gateway integration tests cover auth, model listing, aliases, non-streaming
   forwarding, incremental SSE, unknown models, missing keys, and upstream error
   pass-through.
-- Key tests cover encrypted-file round-trip, wrong-passphrase/tamper rejection,
-  file-backend set/read/delete, and masking. OS-keychain success is not
+- Key tests cover local key-file round-trip, format rejection, and masking. OS-keychain success is not
   automated.
 - Tests set `FREEROUTER_HOME` to a temp dir; keep path resolution lazy so this
   works. The gateway tests use an in-memory SQLite database.
@@ -252,9 +248,8 @@ non-zero if every provider fails.
   `pnpm format`, or `./node_modules/.bin/biome`.
 - `@napi-rs/keyring` is loaded with `createRequire(...)` because it is a native
   optional-platform package; do not replace it with a static import. Linux
-  requires Secret Service, otherwise keys fall back to `keys.enc`.
-- When `keys.enc` exists, non-interactive/`--json` commands need
-  `FREEROUTER_PASSPHRASE`; an interactive prompt would corrupt JSON output.
+  requires Secret Service, otherwise keys fall back to `keys.json`.
+- `keys.json` is plaintext; keep it out of backups and never commit it.
 - Do not write `pnpm dev -- <command>`. This pnpm setup passes the literal `--`
   to tsx. Use `pnpm dev <command>`.
 

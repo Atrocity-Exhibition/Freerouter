@@ -1,14 +1,22 @@
 import { PassThrough, type Readable, type Writable } from "node:stream";
+import { styleText } from "node:util";
 import * as clack from "@clack/prompts";
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
 import { type Config, createDefaultConfig, routeNameSchema } from "../../config/schema";
+import { forwardChatCompletion } from "../../gateway/chat";
+import { warnLegacyKeyFile } from "../../keys/key-file";
 import { readStoredKeys } from "../../keys/store";
 import { isFreeModel } from "../../registry/free-rules";
 import { loadProviderSources } from "../../registry/load";
 import type { FreeRule, Provider } from "../../registry/schema";
 import { validateNewProviderId } from "../../registry/user-providers";
 import { type CommitSetupOptions, commitSetupState } from "../../setup/commit";
+import {
+  type ModelPickerFn,
+  type ModelPickerTestResult,
+  runModelPicker,
+} from "../../setup/model-picker";
 import {
   createSetupState,
   deleteNamedRoute,
@@ -33,6 +41,7 @@ import { openDatabase } from "../../store/db";
 import { listModels, type ModelRow } from "../../store/models";
 import { fetchProviderModels } from "../../sync/fetch-models";
 import type { NormalizedModel } from "../../sync/normalize";
+import { extractChatReply, truncateText } from "../../util/chat-reply";
 import { BadArgumentsError, ConfigNotFoundError, errorMessage } from "../../util/errors";
 
 export interface SelectOption<T> {
@@ -83,6 +92,7 @@ export interface RunSetupOptions {
   prompts?: SetupPrompts;
   commitOptions?: CommitSetupOptions;
   fetchModelsFn?: FetchModelsFn;
+  modelPicker?: ModelPickerFn;
 }
 
 export interface RunSetupResult {
@@ -212,12 +222,12 @@ function isKeyConfigured(state: SetupState, providerId: string): boolean {
 function formatProviderLabel(state: SetupState, provider: Provider): string {
   const tags: string[] = [];
   if (isKeyConfigured(state, provider.id)) {
-    tags.push("configured");
+    tags.push(styleText("green", "[configured]"));
   }
   if (state.config.disabled_providers.includes(provider.id)) {
-    tags.push("disabled");
+    tags.push("[disabled]");
   }
-  const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+  const suffix = tags.length > 0 ? ` ${tags.join(", ")}` : "";
   return `${provider.id} (${provider.name})${suffix}`;
 }
 
@@ -689,108 +699,117 @@ async function configureProvidersFlow(
   }
 }
 
-async function configureModelsFlow(
+export const MODEL_TEST_PROMPT = "What's 1+1? Reply with only the number.";
+
+export async function testSetupModels(
+  models: string[],
   state: SetupState,
-  models: ModelRow[],
-  prompts: SetupPrompts,
-  screen: SetupScreen,
-): Promise<boolean> {
-  const allActive = canonicalModels(models);
+): Promise<ModelPickerTestResult[]> {
+  const providers = new Map(effectiveProviders(state).map((provider) => [provider.id, provider]));
+  const results: ModelPickerTestResult[] = [];
 
-  while (true) {
-    renderMenuScreen(prompts, screen);
-    const action = await prompts.select<"toggle_disabled" | "set_default" | "back">({
-      message: "Configure models",
-      backValue: "back",
-      options: [
-        {
-          value: "toggle_disabled",
-          label: "Disable / re-enable models",
-          hint: `${state.config.disabled_models.length} disabled`,
-        },
-        {
-          value: "set_default",
-          label: "Set default model (free/default)",
-          hint: state.config.default_model ?? "unset",
-        },
-        { value: "back", label: "Back" },
-      ],
-    });
-    if (prompts.isCancel(action)) return false;
-    if (action === "back") return true;
-
-    if (action === "toggle_disabled") {
-      if (allActive.length === 0) {
-        pushNotice(screen, {
-          kind: "note",
-          message: "No cached models found. Run `freerouter sync` first.",
-          title: "Models",
-        });
-        continue;
-      }
-
-      renderMenuScreen(prompts, screen);
-      const activeSet = new Set(allActive);
-      const currentDisabledActive = state.config.disabled_models.filter((item) =>
-        activeSet.has(item),
-      );
-      const selected = await prompts.multiselect<string>({
-        message: "Select models to disable (space to toggle, enter to confirm)",
-        options: allActive.map((canonical) => ({
-          value: canonical,
-          label: canonical,
-          hint: state.config.default_model === canonical ? "current default" : undefined,
-        })),
-        initialValues: currentDisabledActive,
-        required: false,
-      });
-      if (prompts.isCancel(selected)) return false;
-
-      const selectedSet = new Set(selected as string[]);
-      for (const canonical of allActive) {
-        toggleModelDisabled(state, canonical, selectedSet.has(canonical));
-      }
+  for (const canonical of models) {
+    const slash = canonical.indexOf("/");
+    const providerId = slash > 0 ? canonical.slice(0, slash) : canonical;
+    const modelId = slash > 0 ? canonical.slice(slash + 1) : "";
+    const provider = providers.get(providerId);
+    if (!provider) {
+      results.push({ model: canonical, ok: false, message: "provider not found" });
       continue;
     }
 
-    if (action === "set_default") {
-      const enabled = activeEnabledModels(state, models);
-      if (enabled.length === 0 && !state.config.default_model) {
-        pushNotice(screen, {
-          kind: "note",
-          message: "No active enabled models available.",
-          title: "Default model",
+    const apiKey = setupProviderKey(state, provider);
+    if (!apiKey) {
+      results.push({
+        model: canonical,
+        ok: false,
+        message: provider.key_env ? `missing key (${provider.key_env})` : "missing key",
+      });
+      continue;
+    }
+
+    const started = Date.now();
+    try {
+      const { response } = await forwardChatCompletion({
+        provider,
+        modelId,
+        body: {
+          model: canonical,
+          messages: [{ role: "user", content: MODEL_TEST_PROMPT }],
+          stream: false,
+        },
+        apiKey,
+        timeoutMs: state.config.request_timeout_ms,
+      });
+      const latencyMs = Date.now() - started;
+      const text = await response.text();
+      if (!response.ok) {
+        results.push({
+          model: canonical,
+          ok: false,
+          message: `HTTP ${response.status}: ${truncateText(text, 120)}`,
+          latencyMs,
         });
         continue;
       }
 
-      renderMenuScreen(prompts, screen);
-      const options: SelectOption<string>[] = [
-        ...enabled.map((canonical) => ({
-          value: canonical,
-          label: canonical,
-          hint: state.config.default_model === canonical ? "current" : undefined,
-        })),
-        ...(state.config.default_model
-          ? [{ value: "__clear__", label: "Clear default model" }]
-          : []),
-        { value: "__back__", label: "Back" },
-      ];
-
-      const chosen = await promptSelectOrCancel<string>(prompts, {
-        message: "Select default model (free/default)",
-        options,
-        backValue: "__back__",
+      const reply = extractChatReply(text).trim();
+      const ok = /\b2\b/.test(reply);
+      results.push({
+        model: canonical,
+        ok,
+        message: ok
+          ? `ok (${latencyMs}ms): ${truncateText(reply, 80)}`
+          : `expected 2, got: ${truncateText(reply, 80)}`,
+        latencyMs,
       });
-      if (chosen === CANCEL_SENTINEL) return false;
-      if (chosen === "__back__") continue;
-      if (chosen === "__clear__") {
-        setDefaultModel(state, undefined);
-      } else {
-        setDefaultModel(state, chosen);
-      }
+    } catch (error) {
+      results.push({
+        model: canonical,
+        ok: false,
+        message: errorMessage(error),
+        latencyMs: Date.now() - started,
+      });
     }
   }
+
+  return results;
+}
+
+async function configureModelsFlow(
+  state: SetupState,
+  models: ModelRow[],
+  screen: SetupScreen,
+  modelPicker: ModelPickerFn,
+): Promise<boolean> {
+  const pickerModels = canonicalModels(models);
+  if (pickerModels.length === 0) {
+    pushNotice(screen, {
+      kind: "note",
+      message: "No cached models found. Run `freerouter sync` first.",
+      title: "Models",
+    });
+    return true;
+  }
+
+  const result = await modelPicker({
+    models: pickerModels,
+    disabled: state.config.disabled_models,
+    defaultModel: state.config.default_model,
+    onTest: (targets) => testSetupModels(targets, state),
+  });
+  if (result.cancelled) {
+    return false;
+  }
+
+  const nextDisabled = new Set(result.disabled);
+  for (const canonical of pickerModels) {
+    toggleModelDisabled(state, canonical, nextDisabled.has(canonical));
+  }
+  if (result.defaultModel !== state.config.default_model) {
+    setDefaultModel(state, result.defaultModel);
+  }
+  return true;
 }
 
 async function editCandidateListFlow(
@@ -919,6 +938,296 @@ async function editCandidateListFlow(
   }
 }
 
+function ordinal(n: number): string {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  const mod10 = n % 10;
+  if (mod10 === 1) return `${n}st`;
+  if (mod10 === 2) return `${n}nd`;
+  if (mod10 === 3) return `${n}rd`;
+  return `${n}th`;
+}
+
+async function pickFallbackModel(
+  message: string,
+  candidates: string[],
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+  options: { current?: string; allowClear?: boolean; clearLabel?: string } = {},
+): Promise<
+  | { action: "pick"; value: string }
+  | { action: "clear" }
+  | { action: "back" }
+  | { action: "cancel" }
+> {
+  if (candidates.length === 0 && !options.current) {
+    pushNotice(screen, {
+      kind: "note",
+      message: "No active enabled models available.",
+      title: "Fallback order",
+    });
+    return { action: "back" };
+  }
+
+  renderMenuScreen(prompts, screen);
+  const selectOptions: SelectOption<string>[] = [
+    ...candidates.map((canonical) => ({
+      value: canonical,
+      label: canonical,
+      hint: options.current === canonical ? "current" : undefined,
+    })),
+    ...(options.allowClear && options.current
+      ? [{ value: "__clear__", label: options.clearLabel ?? "Clear this slot" }]
+      : []),
+    { value: "__back__", label: "Back" },
+  ];
+
+  const chosen = await promptSelectOrCancel<string>(prompts, {
+    message,
+    options: selectOptions,
+    backValue: "__back__",
+  });
+  if (chosen === CANCEL_SENTINEL) return { action: "cancel" };
+  if (chosen === "__back__") return { action: "back" };
+  if (chosen === "__clear__") return { action: "clear" };
+  return { action: "pick", value: chosen };
+}
+
+async function editFallbackOrderFlow(
+  state: SetupState,
+  models: ModelRow[],
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+): Promise<boolean> {
+  let defaultModel = state.config.default_model;
+  const chain = [...state.config.chain];
+
+  while (true) {
+    renderMenuScreen(prompts, screen);
+    const enabled = activeEnabledModels(state, models);
+    const activeSet = new Set(canonicalModels(models));
+    const slotCount = Math.max(2, chain.length);
+
+    const summaryLines = [
+      `1. Default: ${defaultModel ?? "(unset)"}${defaultModel && !activeSet.has(defaultModel) ? " (not in active cache)" : ""}`,
+      ...Array.from({ length: slotCount }, (_, idx) => {
+        const entry = chain[idx];
+        const stale = entry && !activeSet.has(entry) ? " (not in active cache)" : "";
+        return `${idx + 2}. ${ordinal(idx + 2)} option: ${entry ?? "(unset)"}${stale}`;
+      }),
+    ];
+    prompts.note(summaryLines.join("\n"), "Fallback order (also used by free/auto)");
+
+    const options: SelectOption<string>[] = [
+      {
+        value: "default",
+        label: `Default: ${defaultModel ?? "(unset)"}`,
+        hint: "1st model tried (free/default)",
+      },
+      ...Array.from({ length: slotCount }, (_, idx) => {
+        const entry = chain[idx];
+        return {
+          value: `slot:${idx}`,
+          label: `${ordinal(idx + 2)} option: ${entry ?? "(unset)"}`,
+          hint: `fallback #${idx + 1}`,
+        };
+      }),
+      {
+        value: "add",
+        label: "Add more",
+        hint:
+          enabled.length > 0
+            ? `append ${ordinal(chain.length + 2)} option`
+            : "no active models cached",
+      },
+      ...(chain.length > 1
+        ? [{ value: "move_up", label: "Move option up", hint: "reorder fallback priority" }]
+        : []),
+      ...(chain.length > 0 ? [{ value: "remove", label: "Remove option" }] : []),
+      ...(chain.length > 0 ? [{ value: "clear", label: "Clear fallback options" }] : []),
+      { value: "back", label: "Done" },
+    ];
+
+    const action = await promptSelectOrCancel<string>(prompts, {
+      message: "Fallback order",
+      options,
+      backValue: "back",
+    });
+    if (action === CANCEL_SENTINEL) return false;
+    if (action === "back") {
+      setDefaultModel(state, defaultModel);
+      setAutoChain(state, chain);
+      return true;
+    }
+
+    if (action === "clear") {
+      chain.splice(0, chain.length);
+      continue;
+    }
+
+    if (action === "default") {
+      const picked = await pickFallbackModel(
+        "Select default model (free/default)",
+        enabled,
+        prompts,
+        screen,
+        {
+          current: defaultModel,
+          allowClear: true,
+          clearLabel: "Clear default model",
+        },
+      );
+      if (picked.action === "cancel") return false;
+      if (picked.action === "clear") defaultModel = undefined;
+      else if (picked.action === "pick") defaultModel = picked.value;
+      continue;
+    }
+
+    if (action === "add") {
+      const remaining = enabled.filter((item) => !chain.includes(item));
+      if (remaining.length === 0) {
+        pushNotice(screen, {
+          kind: "note",
+          message: "No additional active enabled models available to add.",
+          title: "Fallback order",
+        });
+        continue;
+      }
+      const picked = await pickFallbackModel(
+        `Select ${ordinal(chain.length + 2)} fallback option`,
+        remaining,
+        prompts,
+        screen,
+      );
+      if (picked.action === "cancel") return false;
+      if (picked.action === "pick") {
+        chain.push(picked.value);
+      }
+      continue;
+    }
+
+    if (action.startsWith("slot:")) {
+      const idx = Number(action.slice("slot:".length));
+      const existing = chain[idx];
+      const candidates = enabled.filter((item) => item === existing || !chain.includes(item));
+      const picked = await pickFallbackModel(
+        `Select ${ordinal(idx + 2)} fallback option`,
+        candidates,
+        prompts,
+        screen,
+        {
+          current: existing,
+          allowClear: existing !== undefined,
+          clearLabel: "Remove this option",
+        },
+      );
+      if (picked.action === "cancel") return false;
+      if (picked.action === "clear" && existing !== undefined) {
+        chain.splice(idx, 1);
+      } else if (picked.action === "pick") {
+        if (idx < chain.length) {
+          chain[idx] = picked.value;
+        } else {
+          chain.push(picked.value);
+        }
+      }
+      continue;
+    }
+
+    if (action === "move_up") {
+      renderMenuScreen(prompts, screen);
+      const chosen = await promptSelectOrCancel<string>(prompts, {
+        message: "Select fallback option to move up",
+        backValue: "__back__",
+        options: [
+          ...chain.slice(1).map((entry, idx) => ({
+            value: String(idx + 1),
+            label: `${ordinal(idx + 3)} option: ${entry}`,
+          })),
+          { value: "__back__", label: "Back" },
+        ],
+      });
+      if (chosen === CANCEL_SENTINEL) return false;
+      if (chosen !== "__back__") {
+        const idx = Number(chosen);
+        const prev = chain[idx - 1];
+        const cur = chain[idx];
+        if (prev !== undefined && cur !== undefined) {
+          chain[idx - 1] = cur;
+          chain[idx] = prev;
+        }
+      }
+      continue;
+    }
+
+    if (action === "remove") {
+      renderMenuScreen(prompts, screen);
+      const chosen = await promptSelectOrCancel<string>(prompts, {
+        message: "Select fallback option to remove",
+        backValue: "__back__",
+        options: [
+          ...chain.map((entry, idx) => ({
+            value: String(idx),
+            label: `${ordinal(idx + 2)} option: ${entry}`,
+          })),
+          { value: "__back__", label: "Back" },
+        ],
+      });
+      if (chosen === CANCEL_SENTINEL) return false;
+      if (chosen !== "__back__") {
+        chain.splice(Number(chosen), 1);
+      }
+    }
+  }
+}
+
+async function configureFallbackFlow(
+  state: SetupState,
+  models: ModelRow[],
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+): Promise<boolean> {
+  while (true) {
+    renderMenuScreen(prompts, screen);
+    const orderSummary = [
+      `default: ${state.config.default_model ?? "unset"}`,
+      ...state.config.chain.map((entry, idx) => `${ordinal(idx + 2)}: ${entry}`),
+    ].join(" -> ");
+
+    const action = await prompts.select<"toggle" | "order" | "back">({
+      message: "Configure fallback",
+      backValue: "back",
+      options: [
+        {
+          value: "toggle",
+          label: state.config.fallback ? "Disable fallback" : "Enable fallback",
+          hint: state.config.fallback
+            ? "currently enabled (explicit models fall back to chain)"
+            : "currently disabled (explicit models do not fall back)",
+        },
+        {
+          value: "order",
+          label: "Fallback order (default / 2nd / 3rd / add more)",
+          hint: orderSummary,
+        },
+        { value: "back", label: "Back" },
+      ],
+    });
+    if (prompts.isCancel(action)) return false;
+    if (action === "back") return true;
+
+    if (action === "toggle") {
+      toggleFallback(state);
+      continue;
+    }
+
+    if (action === "order") {
+      const ok = await editFallbackOrderFlow(state, models, prompts, screen);
+      if (!ok) return false;
+    }
+  }
+}
+
 async function configureRoutingFlow(
   state: SetupState,
   models: ModelRow[],
@@ -929,11 +1238,6 @@ async function configureRoutingFlow(
     renderMenuScreen(prompts, screen);
     const routeNames = Object.keys(state.config.routes).sort((a, b) => a.localeCompare(b));
     const options: SelectOption<string>[] = [
-      {
-        value: "chain",
-        label: "Edit auto chain (free/auto)",
-        hint: state.config.chain.length > 0 ? state.config.chain.join(" -> ") : "empty",
-      },
       {
         value: "create_route",
         label: "Create custom route (freerouter/<name>)",
@@ -948,29 +1252,12 @@ async function configureRoutingFlow(
     ];
 
     const choice = await promptSelectOrCancel<string>(prompts, {
-      message: "Configure routing (chain & custom aliases)",
+      message: "Configure custom routes (freerouter/<name>)",
       options,
       backValue: "back",
     });
     if (choice === CANCEL_SENTINEL) return false;
     if (choice === "back") return true;
-
-    if (choice === "chain") {
-      const result = await editCandidateListFlow(
-        "Auto chain (free/auto)",
-        state.config.chain,
-        state,
-        models,
-        prompts,
-        screen,
-        false,
-      );
-      if (result.action === "cancel") return false;
-      if (result.action === "save") {
-        setAutoChain(state, result.list);
-      }
-      continue;
-    }
 
     if (choice === "create_route") {
       renderMenuScreen(prompts, screen);
@@ -1036,8 +1323,10 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
   }
 
   const prompts = options.prompts ?? createClackPrompts();
+  const modelPicker = options.modelPicker ?? runModelPicker;
   const fetchModelsFn: FetchModelsFn =
     options.fetchModelsFn ?? ((fetchOpts) => fetchProviderModels(fetchOpts));
+  await warnLegacyKeyFile();
   let configExisted = true;
   let config: Config;
   try {
@@ -1071,10 +1360,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
   }
 
-  const storedKeys = await readStoredKeys(
-    providers.map((provider) => provider.id),
-    { allowPrompt: true },
-  );
+  const storedKeys = await readStoredKeys(providers.map((provider) => provider.id));
 
   const state = createSetupState({
     config,
@@ -1117,13 +1403,13 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
         },
         {
           value: "routing",
-          label: "Configure routing (chain & custom aliases)",
-          hint: `chain: ${state.config.chain.length}, routes: ${routeCount}`,
+          label: "Configure custom routes (freerouter/<name>)",
+          hint: `${routeCount} custom route(s)`,
         },
         {
           value: "fallback",
-          label: `Fallback: ${state.config.fallback ? "enabled" : "disabled"}`,
-          hint: "toggle explicit-model fallback",
+          label: "Configure fallback",
+          hint: `${state.config.fallback ? "enabled" : "disabled"} | order: ${state.config.chain.length}`,
         },
         {
           value: "compression",
@@ -1161,7 +1447,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "models") {
-      const ok = await configureModelsFlow(state, currentModels, prompts, screen);
+      const ok = await configureModelsFlow(state, currentModels, screen, modelPicker);
       if (!ok) {
         prompts.outro("Cancelled. No changes were saved.");
         return { saved: false, cancelled: true };
@@ -1179,7 +1465,11 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "fallback") {
-      toggleFallback(state);
+      const ok = await configureFallbackFlow(state, currentModels, prompts, screen);
+      if (!ok) {
+        prompts.outro("Cancelled. No changes were saved.");
+        return { saved: false, cancelled: true };
+      }
       continue;
     }
 

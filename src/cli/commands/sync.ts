@@ -28,7 +28,7 @@ export function syncCommand(): Command {
       }
 
       const db = openDatabase();
-      const keys = await resolveProviderKeys(selected, { allowPrompt: !options.json });
+      const keys = await resolveProviderKeys(selected);
       const results: SyncProviderResult[] = [];
       try {
         for (const provider of selected) {

@@ -5,6 +5,7 @@ import { resolveModel } from "../../gateway/resolve";
 import { resolveProviderKeys } from "../../keys/store";
 import { loadProviders } from "../../registry/load";
 import { openDatabase } from "../../store/db";
+import { extractChatReply, truncateText } from "../../util/chat-reply";
 import { errorMessage, FreerouterError, MissingKeyError } from "../../util/errors";
 
 interface TestOptions {
@@ -34,7 +35,7 @@ export function testCommand(): Command {
       }
 
       const { provider, model, canonical } = resolved.value;
-      const keys = await resolveProviderKeys([provider], { allowPrompt: !options.json });
+      const keys = await resolveProviderKeys([provider]);
       const apiKey = keys.get(provider.id)?.key;
       if (!apiKey) {
         throw new MissingKeyError(provider.id, provider.key_env);
@@ -66,11 +67,11 @@ export function testCommand(): Command {
       const text = await response.text();
       if (!response.ok) {
         throw new FreerouterError(
-          `Provider returned HTTP ${response.status}: ${truncate(text, 300)}`,
+          `Provider returned HTTP ${response.status}: ${truncateText(text, 300)}`,
         );
       }
 
-      const reply = extractReply(text);
+      const reply = extractChatReply(text);
       if (options.json) {
         console.log(JSON.stringify({ model: canonical, latency_ms: latency, reply }, null, 2));
         return;
@@ -79,20 +80,4 @@ export function testCommand(): Command {
       console.log(`${canonical}  ${latency}ms`);
       console.log(reply);
     });
-}
-
-function extractReply(text: string): string {
-  try {
-    const parsed = JSON.parse(text) as {
-      choices?: { message?: { content?: unknown } }[];
-    };
-    const content = parsed.choices?.[0]?.message?.content;
-    return typeof content === "string" ? content : text;
-  } catch {
-    return text;
-  }
-}
-
-function truncate(value: string, maxLength: number): string {
-  return value.length <= maxLength ? value : `${value.slice(0, maxLength)}...`;
 }

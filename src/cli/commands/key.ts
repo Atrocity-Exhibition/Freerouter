@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
+import { warnLegacyKeyFile } from "../../keys/key-file";
 import { promptSecret } from "../../keys/prompt";
 import {
   deleteStoredKey,
@@ -20,6 +21,7 @@ export function keyCommand(): Command {
       .argument("<provider>", "provider id")
       .action(async (providerId: string) => {
         await loadConfig();
+        await warnLegacyKeyFile();
         const { providers } = await loadProviders();
         const provider = providers.find((entry) => entry.id === providerId);
         if (!provider) {
@@ -35,7 +37,7 @@ export function keyCommand(): Command {
         }
 
         const storage = await setPreparedKey(plan, provider.id, secret);
-        const where = storage === "keychain" ? "the OS keychain" : "the encrypted key file";
+        const where = storage === "keychain" ? "the OS keychain" : "the local key file";
         console.log(`Saved key for ${provider.id} in ${where}.`);
       }),
   );
@@ -46,6 +48,7 @@ export function keyCommand(): Command {
       .argument("<provider>", "provider id")
       .action(async (providerId: string) => {
         await loadConfig();
+        await warnLegacyKeyFile();
         const result = await deleteStoredKey(providerId);
         if (!result.keychain && !result.file) {
           console.log(`No stored key for ${providerId}.`);
@@ -61,11 +64,9 @@ export function keyCommand(): Command {
       .option("--json", "print machine-readable output")
       .action(async (options: { json?: boolean }) => {
         await loadConfig();
+        await warnLegacyKeyFile();
         const { providers } = await loadProviders();
-        const stored = await readStoredKeys(
-          providers.map((provider) => provider.id),
-          { allowPrompt: !options.json },
-        );
+        const stored = await readStoredKeys(providers.map((provider) => provider.id));
 
         const rows: { provider: string; masked: string; source: string }[] = [];
         for (const provider of providers) {

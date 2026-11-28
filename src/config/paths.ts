@@ -15,6 +15,11 @@ export function providersDir(): string {
 }
 
 export function keysPath(): string {
+  return join(freerouterHome(), "keys.json");
+}
+
+/** Pre-passphrase-removal key file. Detected only to warn the user. */
+export function legacyKeysPath(): string {
   return join(freerouterHome(), "keys.enc");
 }
 

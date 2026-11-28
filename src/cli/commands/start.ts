@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
 import { startGateway } from "../../gateway/server";
+import { warnLegacyKeyFile } from "../../keys/key-file";
 import { resolveProviderKeys } from "../../keys/store";
 import { loadProviders } from "../../registry/load";
 import type { Provider } from "../../registry/schema";
@@ -90,6 +91,7 @@ export function startCommand(): Command {
         console.warn(`warning: ${warning}`);
       }
 
+      await warnLegacyKeyFile();
       const resolved = await resolveProviderKeys(providers);
       const providerKeys = new Map(
         [...resolved].map(([providerId, entry]) => [providerId, entry.key]),

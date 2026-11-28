@@ -15,6 +15,11 @@ import { createDefaultConfig } from "../../src/config/schema";
 import { readStoredKeys, setStoredKey } from "../../src/keys/store";
 import { loadProviders } from "../../src/registry/load";
 import { writeUserProvider } from "../../src/registry/user-providers";
+import type {
+  ModelPickerFn,
+  ModelPickerOptions,
+  ModelPickerResult,
+} from "../../src/setup/model-picker";
 import { openDatabase } from "../../src/store/db";
 import { listModels, upsertModels } from "../../src/store/models";
 
@@ -91,19 +96,31 @@ function createScriptedPrompts(steps: Array<unknown>): {
   return { prompts, notes, warnings, errors, outros, selectOptionSnapshots };
 }
 
+function createScriptedModelPicker(result: ModelPickerResult): {
+  modelPicker: ModelPickerFn;
+  calls: ModelPickerOptions[];
+} {
+  const calls: ModelPickerOptions[] = [];
+  return {
+    modelPicker: async (options) => {
+      calls.push(options);
+      return result;
+    },
+    calls,
+  };
+}
+
 let home: string;
 
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), "freerouter-setup-cmd-"));
   process.env.FREEROUTER_HOME = home;
   process.env.FREEROUTER_KEY_STORE = "file";
-  process.env.FREEROUTER_PASSPHRASE = "test-passphrase";
 });
 
 afterEach(async () => {
   delete process.env.FREEROUTER_HOME;
   delete process.env.FREEROUTER_KEY_STORE;
-  delete process.env.FREEROUTER_PASSPHRASE;
   delete process.env.MY_LOCAL_ENV_KEY;
   await rm(home, { recursive: true, force: true });
 });
@@ -122,7 +139,7 @@ describe("freerouter setup command", () => {
     });
 
     expect(await loadConfig()).toEqual(initial);
-    expect(existsSync(join(home, "keys.enc"))).toBe(false);
+    expect(existsSync(join(home, "keys.json"))).toBe(false);
   });
 
   it("cancels cleanly without writing staged changes to disk", async () => {
@@ -130,7 +147,9 @@ describe("freerouter setup command", () => {
     await writeConfig(initial);
 
     const { prompts } = createScriptedPrompts([
-      "fallback", // toggles fallback in memory
+      "fallback",
+      "toggle", // toggles fallback in memory
+      "back",
       "compression", // read-only notice
       "cancel", // main menu cancel
       true, // confirm discard unsaved changes
@@ -198,39 +217,47 @@ describe("freerouter setup command", () => {
       "toggle",
       "back",
       "back",
-      // 2. Models: disable beta/m1:free and set default beta/m2:free
+      // 2. Models: picker disables beta/m1:free and sets default beta/m2:free
       "models",
-      "toggle_disabled",
-      ["beta/m1:free"],
-      "set_default",
-      "beta/m2:free",
-      "back",
-      // 3. Routing: set chain and create custom route freerouter/coding
+      // 3. Routing: create custom route freerouter/coding
       "routing",
-      "chain",
-      "add",
-      "beta/m2:free",
-      "back",
       "create_route",
       "coding",
       "add",
       "beta/m2:free",
       "back",
       "back",
-      // 4. Toggle fallback and view compression notice
+      // 4. Fallback: enable explicit fallback and set fallback order, then view compression notice
       "fallback",
+      "toggle",
+      "order",
+      "add",
+      "beta/m2:free",
+      "back",
+      "back",
       "compression",
       // 5. Save and exit
       "save",
     ]);
 
+    const { modelPicker, calls: pickerCalls } = createScriptedModelPicker({
+      cancelled: false,
+      disabled: ["beta/m1:free"],
+      defaultModel: "beta/m2:free",
+    });
+
     const result = await runSetupSession({
       isTty: true,
       prompts,
+      modelPicker,
       fetchModelsFn: async () => [],
     });
     expect(result).toEqual({ saved: true, cancelled: false });
     expect(notes.some((entry) => entry.includes("not implemented"))).toBe(true);
+    expect(pickerCalls).toHaveLength(1);
+    expect(pickerCalls[0]?.models).toEqual(["alpha/a1:free", "beta/m1:free", "beta/m2:free"]);
+    expect(pickerCalls[0]?.disabled).toEqual([]);
+    expect(pickerCalls[0]?.defaultModel).toBeUndefined();
 
     const saved = await loadConfig();
     expect(saved.disabled_providers).toEqual(["alpha"]);
@@ -420,7 +447,9 @@ describe("freerouter setup command", () => {
     await writeConfig(createDefaultConfig());
 
     const { prompts, errors } = createScriptedPrompts([
-      "fallback", // stage fallback = true
+      "fallback",
+      "toggle", // stage fallback = true
+      "back",
       "save", // first save fails
       "save", // retry save succeeds
     ]);
@@ -433,7 +462,7 @@ describe("freerouter setup command", () => {
         writeConfigFn: async (cfg) => {
           attempts++;
           if (attempts === 1) {
-            throw new Error("The passphrase must be at least 8 characters.");
+            throw new Error("The disk is full.");
           }
           await writeConfig(cfg);
         },
@@ -442,7 +471,7 @@ describe("freerouter setup command", () => {
 
     expect(result).toEqual({ saved: true, cancelled: false });
     expect(attempts).toBe(2);
-    expect(errors.some((e) => e.includes("at least 8 characters"))).toBe(true);
+    expect(errors.some((e) => e.includes("disk is full"))).toBe(true);
     expect((await loadConfig()).fallback).toBe(true);
   });
 
@@ -471,19 +500,23 @@ describe("freerouter setup command", () => {
       "back",
       "back",
       "models",
-      "set_default",
-      "alpha/fast:free", // available in same session before save!
-      "back",
       "cancel",
       true,
     ]);
+    const cancelPicker = createScriptedModelPicker({
+      cancelled: false,
+      disabled: [],
+      defaultModel: "alpha/fast:free",
+    });
 
     const cancelled = await runSetupSession({
       isTty: true,
       prompts: cancelRun.prompts,
+      modelPicker: cancelPicker.modelPicker,
       fetchModelsFn: async () => syncedModels,
     });
     expect(cancelled).toEqual({ saved: false, cancelled: true });
+    expect(cancelPicker.calls[0]?.models).toEqual(["alpha/fast:free"]);
 
     const dbAfterCancel = openDatabase();
     expect(listModels(dbAfterCancel)).toEqual([]);
@@ -497,15 +530,18 @@ describe("freerouter setup command", () => {
       "back",
       "back",
       "models",
-      "set_default",
-      "alpha/fast:free",
-      "back",
       "save",
     ]);
+    const savePicker = createScriptedModelPicker({
+      cancelled: false,
+      disabled: [],
+      defaultModel: "alpha/fast:free",
+    });
 
     const saved = await runSetupSession({
       isTty: true,
       prompts: saveRun.prompts,
+      modelPicker: savePicker.modelPicker,
       fetchModelsFn: async () => syncedModels,
     });
     expect(saved).toEqual({ saved: true, cancelled: false });
@@ -684,5 +720,78 @@ describe("freerouter setup command", () => {
     expect(prevClearIdx).toBeGreaterThan(-1);
     expect(prevIntroIdx).toBeGreaterThan(prevClearIdx);
     expect(events[compressionNoteIdx + 1]).toBe("select:Select configuration section");
+  });
+
+  it("configures fallback enable/disable and default/2nd/3rd/add-more order, while routing keeps custom routes only", async () => {
+    await writeConfig(createDefaultConfig());
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "alpha",
+      [
+        { id: "m1:free", contextLength: 8192, supportsTools: true },
+        { id: "m2:free", contextLength: 8192, supportsTools: true },
+        { id: "m3:free", contextLength: 8192, supportsTools: true },
+        { id: "m4:free", contextLength: 8192, supportsTools: true },
+      ],
+      "2026-11-27T00:00:00Z",
+    );
+    db.close();
+
+    const { prompts, selectOptionSnapshots } = createScriptedPrompts([
+      "routing",
+      "back",
+      "fallback",
+      "toggle", // enable fallback
+      "order",
+      "default",
+      "alpha/m1:free",
+      "slot:0", // 2nd option
+      "alpha/m2:free",
+      "slot:1", // 3rd option
+      "alpha/m3:free",
+      "add", // 4th option ("Add more")
+      "alpha/m4:free",
+      "move_up",
+      "2", // move 4th option (index 2 in chain) up ahead of 3rd option
+      "back", // Done -> commits default_model and chain to staged config
+      "back", // Back from fallback submenu
+      "save",
+    ]);
+
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: true, cancelled: false });
+
+    const fallbackMenu = selectOptionSnapshots.find((s) => s.message === "Configure fallback");
+    expect(fallbackMenu?.options.map((o) => o.value)).toEqual(["toggle", "order", "back"]);
+
+    const orderMenu = selectOptionSnapshots.find((s) => s.message === "Fallback order");
+    expect(orderMenu?.options.map((o) => o.value)).toEqual([
+      "default",
+      "slot:0",
+      "slot:1",
+      "add",
+      "back",
+    ]);
+
+    const routingMenu = selectOptionSnapshots.find(
+      (s) => s.message === "Configure custom routes (freerouter/<name>)",
+    );
+    expect(routingMenu?.options.some((o) => o.value === "chain")).toBe(false);
+
+    const saved = await loadConfig();
+    expect(saved.fallback).toBe(true);
+    expect(saved.default_model).toBe("alpha/m1:free");
+    expect(saved.chain).toEqual(["alpha/m2:free", "alpha/m4:free", "alpha/m3:free"]);
   });
 });
