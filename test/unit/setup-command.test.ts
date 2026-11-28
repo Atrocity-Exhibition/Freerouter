@@ -2,15 +2,21 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { runSetupSession, type SetupPrompts } from "../../src/cli/commands/setup";
+import {
+  runSetupSession,
+  type SelectOption,
+  type SetupPrompts,
+  selectWithArrows,
+} from "../../src/cli/commands/setup";
 import { loadConfig, writeConfig } from "../../src/config/load";
 import { createDefaultConfig } from "../../src/config/schema";
 import { readStoredKeys, setStoredKey } from "../../src/keys/store";
 import { loadProviders } from "../../src/registry/load";
 import { writeUserProvider } from "../../src/registry/user-providers";
 import { openDatabase } from "../../src/store/db";
-import { upsertModels } from "../../src/store/models";
+import { listModels, upsertModels } from "../../src/store/models";
 
 const CANCEL = Symbol("cancel");
 
@@ -18,7 +24,9 @@ function createScriptedPrompts(steps: Array<unknown>): {
   prompts: SetupPrompts;
   notes: string[];
   warnings: string[];
+  errors: string[];
   outros: string[];
+  selectOptionSnapshots: Array<{ message: string; options: SelectOption<unknown>[] }>;
 } {
   let index = 0;
   const next = () => {
@@ -30,7 +38,9 @@ function createScriptedPrompts(steps: Array<unknown>): {
 
   const notes: string[] = [];
   const warnings: string[] = [];
+  const errors: string[] = [];
   const outros: string[] = [];
+  const selectOptionSnapshots: Array<{ message: string; options: SelectOption<unknown>[] }> = [];
 
   const prompts: SetupPrompts = {
     intro: () => {},
@@ -43,7 +53,16 @@ function createScriptedPrompts(steps: Array<unknown>): {
     warn: (message) => {
       warnings.push(message);
     },
-    select: async () => next() as never,
+    error: (message) => {
+      errors.push(message);
+    },
+    select: async (options) => {
+      selectOptionSnapshots.push({
+        message: options.message,
+        options: options.options as SelectOption<unknown>[],
+      });
+      return next() as never;
+    },
     multiselect: async () => next() as never,
     text: async (options) => {
       const value = next();
@@ -69,7 +88,7 @@ function createScriptedPrompts(steps: Array<unknown>): {
     isCancel: (value) => value === CANCEL,
   };
 
-  return { prompts, notes, warnings, outros };
+  return { prompts, notes, warnings, errors, outros, selectOptionSnapshots };
 }
 
 let home: string;
@@ -205,7 +224,11 @@ describe("freerouter setup command", () => {
       "save",
     ]);
 
-    const result = await runSetupSession({ isTty: true, prompts });
+    const result = await runSetupSession({
+      isTty: true,
+      prompts,
+      fetchModelsFn: async () => [],
+    });
     expect(result).toEqual({ saved: true, cancelled: false });
     expect(notes.some((entry) => entry.includes("not implemented"))).toBe(true);
 
@@ -342,11 +365,324 @@ describe("freerouter setup command", () => {
       "save",
     ]);
 
-    const result = await runSetupSession({ isTty: true, prompts });
+    const result = await runSetupSession({
+      isTty: true,
+      prompts,
+      fetchModelsFn: async () => [],
+    });
     expect(result).toEqual({ saved: true, cancelled: false });
     expect(warnings.some((entry) => entry.includes("MY_LOCAL_ENV_KEY"))).toBe(true);
 
     const saved = await loadConfig();
     expect(saved.routes).toEqual({ coding: ["beta/m2:free", "beta/m1:free"] });
+  });
+
+  it("shows [configured] in provider labels when an API key is configured", async () => {
+    await writeConfig(createDefaultConfig());
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+    await writeUserProvider({
+      id: "beta",
+      name: "Beta",
+      base_url: "https://beta.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+    await setStoredKey("alpha", "sk-alpha-1234");
+
+    const { prompts, selectOptionSnapshots } = createScriptedPrompts([
+      "providers",
+      "back",
+      "cancel",
+    ]);
+
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: false, cancelled: true });
+
+    const providerSelect = selectOptionSnapshots.find((s) => s.message === "Configure providers");
+    expect(providerSelect).toBeDefined();
+    const alphaOpt = providerSelect?.options.find((o) => o.value === "provider:alpha");
+    const betaOpt = providerSelect?.options.find((o) => o.value === "provider:beta");
+    expect(alphaOpt?.label).toContain("[configured]");
+    expect(betaOpt?.label).not.toContain("[configured]");
+  });
+
+  it("keeps setup running with staged changes intact if Save and exit fails", async () => {
+    await writeConfig(createDefaultConfig());
+
+    const { prompts, errors } = createScriptedPrompts([
+      "fallback", // stage fallback = true
+      "save", // first save fails
+      "save", // retry save succeeds
+    ]);
+
+    let attempts = 0;
+    const result = await runSetupSession({
+      isTty: true,
+      prompts,
+      commitOptions: {
+        writeConfigFn: async (cfg) => {
+          attempts++;
+          if (attempts === 1) {
+            throw new Error("The passphrase must be at least 8 characters.");
+          }
+          await writeConfig(cfg);
+        },
+      },
+    });
+
+    expect(result).toEqual({ saved: true, cancelled: false });
+    expect(attempts).toBe(2);
+    expect(errors.some((e) => e.includes("at least 8 characters"))).toBe(true);
+    expect((await loadConfig()).fallback).toBe(true);
+  });
+
+  it("auto-syncs free models when entering an API key and persists them only on Save", async () => {
+    await writeConfig(createDefaultConfig());
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+
+    const syncedModels = [
+      { id: "fast:free", contextLength: 8192, supportsTools: true },
+      { id: "paid-pro", contextLength: 8192, supportsTools: true },
+    ];
+
+    const cancelRun = createScriptedPrompts([
+      "providers",
+      "provider:alpha",
+      "key",
+      "sk-alpha-new",
+      "back",
+      "back",
+      "models",
+      "set_default",
+      "alpha/fast:free", // available in same session before save!
+      "back",
+      "cancel",
+      true,
+    ]);
+
+    const cancelled = await runSetupSession({
+      isTty: true,
+      prompts: cancelRun.prompts,
+      fetchModelsFn: async () => syncedModels,
+    });
+    expect(cancelled).toEqual({ saved: false, cancelled: true });
+
+    const dbAfterCancel = openDatabase();
+    expect(listModels(dbAfterCancel)).toEqual([]);
+    dbAfterCancel.close();
+
+    const saveRun = createScriptedPrompts([
+      "providers",
+      "provider:alpha",
+      "key",
+      "sk-alpha-new",
+      "back",
+      "back",
+      "models",
+      "set_default",
+      "alpha/fast:free",
+      "back",
+      "save",
+    ]);
+
+    const saved = await runSetupSession({
+      isTty: true,
+      prompts: saveRun.prompts,
+      fetchModelsFn: async () => syncedModels,
+    });
+    expect(saved).toEqual({ saved: true, cancelled: false });
+    expect((await loadConfig()).default_model).toBe("alpha/fast:free");
+
+    const dbAfterSave = openDatabase();
+    const persisted = listModels(dbAfterSave);
+    dbAfterSave.close();
+    expect(persisted.map((m) => `${m.provider}/${m.model_id}`)).toEqual(["alpha/fast:free"]);
+  });
+
+  it("warns and stays in setup if auto-sync fails after entering an API key", async () => {
+    await writeConfig(createDefaultConfig());
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+
+    const { prompts, warnings } = createScriptedPrompts([
+      "providers",
+      "provider:alpha",
+      "key",
+      "sk-alpha-new",
+      "back",
+      "back",
+      "save",
+    ]);
+
+    const result = await runSetupSession({
+      isTty: true,
+      prompts,
+      fetchModelsFn: async () => {
+        throw new Error("HTTP 401 unauthorized");
+      },
+    });
+    expect(result).toEqual({ saved: true, cancelled: false });
+    expect(warnings.some((w) => w.includes("Auto-sync") && w.includes("401"))).toBe(true);
+    expect((await readStoredKeys(["alpha"])).get("alpha")?.key).toBe("sk-alpha-new");
+  });
+
+  it("supports right arrow to select and left arrow to go back in selectWithArrows", async () => {
+    const inputRight = new PassThrough();
+    const outputRight = new PassThrough();
+    const promiseRight = selectWithArrows(
+      {
+        message: "Pick",
+        options: [
+          { value: "one", label: "One" },
+          { value: "two", label: "Two" },
+        ],
+        backValue: "back",
+      },
+      { input: inputRight, output: outputRight },
+    );
+    setTimeout(() => {
+      inputRight.write("\x1b[B"); // down to Two
+      inputRight.write("\x1b[C"); // right -> Enter
+    }, 20);
+    await expect(promiseRight).resolves.toBe("two");
+
+    const inputLeft = new PassThrough();
+    const outputLeft = new PassThrough();
+    const promiseLeft = selectWithArrows(
+      {
+        message: "Pick",
+        options: [
+          { value: "one", label: "One" },
+          { value: "back", label: "Back" },
+        ],
+        backValue: "back",
+      },
+      { input: inputLeft, output: outputLeft },
+    );
+    setTimeout(() => {
+      inputLeft.write("\x1b[D"); // left -> backValue
+    }, 20);
+    await expect(promiseLeft).resolves.toBe("back");
+
+    const inputRootLeft = new PassThrough();
+    const outputRootLeft = new PassThrough();
+    const promiseRootLeft = selectWithArrows(
+      {
+        message: "Root",
+        options: [{ value: "one", label: "One" }],
+      },
+      { input: inputRootLeft, output: outputRootLeft },
+    );
+    setTimeout(() => {
+      inputRootLeft.write("\x1b[D"); // ignored because no backValue
+      inputRootLeft.write("\x1b[C"); // right -> One
+    }, 20);
+    await expect(promiseRootLeft).resolves.toBe("one");
+  });
+
+  it("resumes shared input stream across consecutive selectWithArrows prompts", async () => {
+    const sharedInput = new PassThrough();
+    const output = new PassThrough();
+
+    const first = selectWithArrows(
+      {
+        message: "First",
+        options: [{ value: "a", label: "A" }],
+      },
+      { input: sharedInput, output },
+    );
+    setTimeout(() => {
+      sharedInput.write("\r");
+    }, 20);
+    await expect(first).resolves.toBe("a");
+
+    const second = selectWithArrows(
+      {
+        message: "Second",
+        options: [{ value: "b", label: "B" }],
+      },
+      { input: sharedInput, output },
+    );
+    expect(sharedInput.isPaused()).toBe(false);
+    setTimeout(() => {
+      sharedInput.write("\r");
+    }, 20);
+    await expect(second).resolves.toBe("b");
+  });
+
+  it("clears screen between menus and preserves notices after redraw", async () => {
+    await writeConfig(createDefaultConfig());
+
+    const events: string[] = [];
+    const { prompts } = createScriptedPrompts([
+      "providers",
+      "back",
+      "providers",
+      "back",
+      "compression",
+      "cancel",
+    ]);
+
+    const origIntro = prompts.intro;
+    const origNote = prompts.note;
+    const origSelect = prompts.select;
+    prompts.clearScreen = () => {
+      events.push("clear");
+    };
+    prompts.intro = (title) => {
+      events.push(`intro:${title}`);
+      origIntro(title);
+    };
+    prompts.note = (message, title) => {
+      events.push(`note:${message}`);
+      origNote(message, title);
+    };
+    prompts.select = async (options) => {
+      events.push(`select:${options.message}`);
+      return origSelect(options);
+    };
+
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: false, cancelled: true });
+
+    const clears = events.filter((e) => e === "clear").length;
+    const intros = events.filter((e) => e.startsWith("intro:")).length;
+    expect(clears).toBeGreaterThanOrEqual(5);
+    expect(intros).toBe(clears);
+
+    const compressionNoteIdx = events.findIndex((e) =>
+      e.includes("Compression is not implemented"),
+    );
+    expect(compressionNoteIdx).toBeGreaterThan(0);
+    const prevClearIdx = events.lastIndexOf("clear", compressionNoteIdx);
+    const prevIntroIdx = events.lastIndexOf("intro:FreeRouter Setup", compressionNoteIdx);
+    expect(prevClearIdx).toBeGreaterThan(-1);
+    expect(prevIntroIdx).toBeGreaterThan(prevClearIdx);
+    expect(events[compressionNoteIdx + 1]).toBe("select:Select configuration section");
   });
 });

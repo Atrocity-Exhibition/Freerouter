@@ -17,19 +17,38 @@ function requireTty(): void {
   }
 }
 
-async function askPassword(message: string): Promise<string> {
-  const value = await password({ message, mask: "*" });
+async function askPassword(
+  message: string,
+  validate?: (value: string | undefined) => string | undefined,
+): Promise<string> {
+  const value = await password({ message, mask: "*", validate });
   if (isCancel(value)) {
     throw new FreerouterError("Operation cancelled.");
   }
   return typeof value === "string" ? value : "";
 }
 
+export function validateNewPassphraseInput(value: string | undefined): string | undefined {
+  if (!value || value.length < MIN_PASSPHRASE_LENGTH) {
+    return `The passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters.`;
+  }
+  return undefined;
+}
+
+export function validateConfirmPassphraseInput(
+  expected: string,
+  value: string | undefined,
+): string | undefined {
+  if (value !== expected) {
+    return "Passphrases do not match.";
+  }
+  return undefined;
+}
+
 function validatePassphrase(value: string): string {
-  if (value.length < MIN_PASSPHRASE_LENGTH) {
-    throw new FreerouterError(
-      `The passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters.`,
-    );
+  const message = validateNewPassphraseInput(value);
+  if (message) {
+    throw new FreerouterError(message);
   }
   return value;
 }
@@ -65,8 +84,12 @@ export async function getPassphraseForCreate(allowPrompt = true): Promise<string
   }
   requireTty();
 
-  const first = validatePassphrase(await askPassword("Create a passphrase for keys.enc"));
-  const second = await askPassword("Confirm passphrase");
+  const first = validatePassphrase(
+    await askPassword("Create a passphrase for keys.enc", validateNewPassphraseInput),
+  );
+  const second = await askPassword("Confirm passphrase", (value) =>
+    validateConfirmPassphraseInput(first, value),
+  );
   if (first !== second) {
     throw new FreerouterError("Passphrases do not match.");
   }

@@ -2,6 +2,7 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { validateConfirmPassphraseInput, validateNewPassphraseInput } from "../../src/keys/prompt";
 import {
   applyStagedKeyChanges,
   deleteStoredKey,
@@ -122,5 +123,14 @@ describe("key store", () => {
     expect(afterRollback.get("unorouter")?.key).toBe("sk-old-uno");
     expect(afterRollback.get("groq")?.key).toBe("sk-old-groq");
     expect(afterRollback.get("custom")).toBeUndefined();
+  });
+
+  it("validates passphrase creation length and confirmation inline", () => {
+    expect(validateNewPassphraseInput(undefined)).toContain("at least 8");
+    expect(validateNewPassphraseInput("1234")).toContain("at least 8");
+    expect(validateNewPassphraseInput("12345678")).toBeUndefined();
+
+    expect(validateConfirmPassphraseInput("secret123", "other")).toBe("Passphrases do not match.");
+    expect(validateConfirmPassphraseInput("secret123", "secret123")).toBeUndefined();
   });
 });

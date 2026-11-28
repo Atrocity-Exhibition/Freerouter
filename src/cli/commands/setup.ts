@@ -1,18 +1,21 @@
+import { PassThrough, type Readable, type Writable } from "node:stream";
 import * as clack from "@clack/prompts";
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
 import { type Config, createDefaultConfig, routeNameSchema } from "../../config/schema";
 import { readStoredKeys } from "../../keys/store";
+import { isFreeModel } from "../../registry/free-rules";
 import { loadProviderSources } from "../../registry/load";
 import type { FreeRule, Provider } from "../../registry/schema";
 import { validateNewProviderId } from "../../registry/user-providers";
-import { commitSetupState } from "../../setup/commit";
+import { type CommitSetupOptions, commitSetupState } from "../../setup/commit";
 import {
   createSetupState,
   deleteNamedRoute,
   effectiveKeyStatus,
   effectiveProviders,
   hasUnsavedChanges,
+  mergeEffectiveModels,
   type SetupState,
   setAutoChain,
   setDefaultModel,
@@ -20,13 +23,16 @@ import {
   stageProviderAdd,
   stageProviderDelete,
   stageProviderKey,
+  stageProviderModels,
   toggleFallback,
   toggleModelDisabled,
   toggleProviderDisabled,
 } from "../../setup/state";
 import { openDatabase } from "../../store/db";
 import { listModels, type ModelRow } from "../../store/models";
-import { BadArgumentsError, ConfigNotFoundError } from "../../util/errors";
+import { fetchProviderModels } from "../../sync/fetch-models";
+import type { NormalizedModel } from "../../sync/normalize";
+import { BadArgumentsError, ConfigNotFoundError, errorMessage } from "../../util/errors";
 
 export interface SelectOption<T> {
   value: T;
@@ -35,11 +41,17 @@ export interface SelectOption<T> {
 }
 
 export interface SetupPrompts {
+  clearScreen?: () => void;
   intro(title: string): void;
   outro(message: string): void;
   note(message: string, title?: string): void;
   warn(message: string): void;
-  select<T>(options: { message: string; options: SelectOption<T>[] }): Promise<T | symbol>;
+  error(message: string): void;
+  select<T>(options: {
+    message: string;
+    options: SelectOption<T>[];
+    backValue?: T;
+  }): Promise<T | symbol>;
   multiselect<T>(options: {
     message: string;
     options: SelectOption<T>[];
@@ -60,9 +72,16 @@ export interface SetupPrompts {
   isCancel(value: unknown): boolean;
 }
 
+export type FetchModelsFn = (options: {
+  provider: Provider;
+  apiKey?: string;
+}) => Promise<NormalizedModel[]>;
+
 export interface RunSetupOptions {
   isTty?: boolean;
   prompts?: SetupPrompts;
+  commitOptions?: CommitSetupOptions;
+  fetchModelsFn?: FetchModelsFn;
 }
 
 export interface RunSetupResult {
@@ -72,17 +91,88 @@ export interface RunSetupResult {
 
 const CANCEL_SENTINEL = Symbol("setup-cancel");
 
+export interface ArrowSelectDeps {
+  input?: Readable & {
+    isTTY?: boolean;
+    setRawMode?: (mode: boolean) => unknown;
+  };
+  output?: Writable;
+}
+
+export async function selectWithArrows<T>(
+  options: {
+    message: string;
+    options: SelectOption<T>[];
+    backValue?: T;
+  },
+  deps: ArrowSelectDeps = {},
+): Promise<T | symbol> {
+  const source = deps.input ?? process.stdin;
+  const output = deps.output ?? process.stdout;
+  const proxy = new PassThrough() as PassThrough & {
+    isTTY?: boolean;
+    setRawMode?: (mode: boolean) => unknown;
+  };
+  proxy.isTTY = source.isTTY;
+  proxy.setRawMode = (mode: boolean) => source.setRawMode?.(mode);
+
+  const controller = new AbortController();
+  let wentBack = false;
+
+  const onData = (chunk: Buffer | string) => {
+    const raw = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+    if (raw.includes("\x1b[D") || raw.includes("\x1bOD")) {
+      if (options.backValue !== undefined) {
+        wentBack = true;
+        controller.abort();
+        return;
+      }
+      const stripped = raw.replaceAll("\x1b[D", "").replaceAll("\x1bOD", "");
+      if (stripped.length === 0) return;
+      proxy.write(stripped.replaceAll("\x1b[C", "\r").replaceAll("\x1bOC", "\r"));
+      return;
+    }
+    if (raw.includes("\x1b[C") || raw.includes("\x1bOC")) {
+      proxy.write(raw.replaceAll("\x1b[C", "\r").replaceAll("\x1bOC", "\r"));
+      return;
+    }
+    proxy.write(chunk);
+  };
+
+  source.on("data", onData);
+  source.resume();
+  try {
+    const result = await clack.select({
+      message: options.message,
+      options: options.options as never,
+      input: proxy,
+      output,
+      signal: controller.signal,
+    });
+    if (wentBack && options.backValue !== undefined) {
+      return options.backValue;
+    }
+    return result as T | symbol;
+  } finally {
+    source.off("data", onData);
+    source.pause?.();
+    proxy.end();
+  }
+}
+
 function createClackPrompts(): SetupPrompts {
   return {
+    clearScreen: process.stdout.isTTY
+      ? () => {
+          process.stdout.write("\x1b[2J\x1b[H");
+        }
+      : undefined,
     intro: (title) => clack.intro(title),
     outro: (message) => clack.outro(message),
     note: (message, title) => clack.note(message, title),
     warn: (message) => clack.log.warn(message),
-    select: (options) =>
-      clack.select({
-        message: options.message,
-        options: options.options as never,
-      }),
+    error: (message) => clack.log.error(message),
+    select: (options) => selectWithArrows(options),
     multiselect: (options) =>
       clack.multiselect({
         message: options.message,
@@ -108,6 +198,81 @@ function createClackPrompts(): SetupPrompts {
     confirm: (options) => clack.confirm(options),
     isCancel: (value) => clack.isCancel(value),
   };
+}
+
+function isKeyConfigured(state: SetupState, providerId: string): boolean {
+  const status = effectiveKeyStatus(state, providerId).status;
+  return status === "staged" || status === "env" || status === "keychain" || status === "file";
+}
+
+function formatProviderLabel(state: SetupState, provider: Provider): string {
+  const tags: string[] = [];
+  if (isKeyConfigured(state, provider.id)) {
+    tags.push("configured");
+  }
+  if (state.config.disabled_providers.includes(provider.id)) {
+    tags.push("disabled");
+  }
+  const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+  return `${provider.id} (${provider.name})${suffix}`;
+}
+
+interface SetupNotice {
+  kind: "note" | "warn" | "error";
+  message: string;
+  title?: string;
+}
+
+interface SetupScreen {
+  notices: SetupNotice[];
+}
+
+function pushNotice(screen: SetupScreen, notice: SetupNotice): void {
+  screen.notices.push(notice);
+}
+
+function flushNotices(prompts: SetupPrompts, screen: SetupScreen): void {
+  for (const notice of screen.notices.splice(0, screen.notices.length)) {
+    if (notice.kind === "note") {
+      prompts.note(notice.message, notice.title);
+    } else if (notice.kind === "warn") {
+      prompts.warn(notice.message);
+    } else {
+      prompts.error(notice.message);
+    }
+  }
+}
+
+function renderMenuScreen(prompts: SetupPrompts, screen: SetupScreen): void {
+  if (prompts.clearScreen) {
+    prompts.clearScreen();
+    prompts.intro("FreeRouter Setup");
+  }
+  flushNotices(prompts, screen);
+}
+
+async function autoSyncProvider(
+  state: SetupState,
+  provider: Provider,
+  apiKey: string,
+  screen: SetupScreen,
+  fetchModelsFn: FetchModelsFn,
+): Promise<void> {
+  try {
+    const allModels = await fetchModelsFn({ provider, apiKey });
+    const freeModels = allModels.filter((model) => isFreeModel(model, provider.free_rule));
+    stageProviderModels(state, provider.id, freeModels);
+    pushNotice(screen, {
+      kind: "note",
+      message: `Synced ${freeModels.length} free / ${allModels.length} models for ${provider.id} (saved on Save and exit).`,
+      title: provider.id,
+    });
+  } catch (error) {
+    pushNotice(screen, {
+      kind: "warn",
+      message: `Auto-sync for ${provider.id} failed: ${errorMessage(error)}`,
+    });
+  }
 }
 
 function formatKeyHint(state: SetupState, provider: Provider): string {
@@ -178,7 +343,13 @@ async function promptPasswordOrCancel(
   return String(value);
 }
 
-async function addCustomProviderFlow(state: SetupState, prompts: SetupPrompts): Promise<boolean> {
+async function addCustomProviderFlow(
+  state: SetupState,
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+  fetchModelsFn: FetchModelsFn,
+): Promise<boolean> {
+  renderMenuScreen(prompts, screen);
   const existingIds = new Set(effectiveProviders(state).map((provider) => provider.id));
   const id = await promptTextOrCancel(prompts, {
     message: "Provider ID (lowercase letters, digits, hyphens)",
@@ -305,7 +476,11 @@ async function addCustomProviderFlow(state: SetupState, prompts: SetupPrompts): 
     ...(keyEnv.trim().length > 0 ? { key_env: keyEnv.trim() } : {}),
   };
 
-  stageProviderAdd(state, provider, secret.trim().length > 0 ? secret.trim() : undefined);
+  const trimmedSecret = secret.trim();
+  stageProviderAdd(state, provider, trimmedSecret.length > 0 ? trimmedSecret : undefined);
+  if (trimmedSecret.length > 0) {
+    await autoSyncProvider(state, provider, trimmedSecret, screen, fetchModelsFn);
+  }
   return true;
 }
 
@@ -313,19 +488,24 @@ async function manageSingleProviderFlow(
   state: SetupState,
   provider: Provider,
   prompts: SetupPrompts,
+  screen: SetupScreen,
+  fetchModelsFn: FetchModelsFn,
 ): Promise<boolean> {
   while (true) {
     const disabled = state.config.disabled_providers.includes(provider.id);
     const keyInfo = effectiveKeyStatus(state, provider.id);
     if (keyInfo.envOverridesStored && provider.key_env) {
-      prompts.note(
-        `Environment variable ${provider.key_env} is active and overrides stored keys.`,
-        provider.id,
-      );
+      pushNotice(screen, {
+        kind: "note",
+        message: `Environment variable ${provider.key_env} is active and overrides stored keys.`,
+        title: provider.id,
+      });
     }
+    renderMenuScreen(prompts, screen);
 
     const action = await prompts.select<"toggle" | "key" | "remove" | "back">({
       message: `Manage provider: ${provider.id} (${provider.name})`,
+      backValue: "back",
       options: [
         {
           value: "toggle",
@@ -364,13 +544,17 @@ async function manageSingleProviderFlow(
         validate: (value) => (value.trim().length === 0 ? "API key cannot be empty." : undefined),
       });
       if (secret === CANCEL_SENTINEL) return false;
-      stageProviderKey(state, provider.id, secret.trim());
+      const trimmedSecret = secret.trim();
+      stageProviderKey(state, provider.id, trimmedSecret);
+      await autoSyncProvider(state, provider, trimmedSecret, screen, fetchModelsFn);
       continue;
     }
 
     if (action === "remove") {
+      renderMenuScreen(prompts, screen);
       const removalChoice = await prompts.select<"disable" | "delete" | "back">({
         message: `Remove ${provider.id}`,
+        backValue: "back",
         options: [
           {
             value: "disable",
@@ -402,17 +586,24 @@ async function manageSingleProviderFlow(
 
       stageProviderDelete(state, provider.id);
       if (provider.key_env && process.env[provider.key_env]) {
-        prompts.warn(
-          `${provider.key_env} is still set in your shell environment and cannot be unset by FreeRouter.`,
-        );
+        pushNotice(screen, {
+          kind: "warn",
+          message: `${provider.key_env} is still set in your shell environment and cannot be unset by FreeRouter.`,
+        });
       }
       return true;
     }
   }
 }
 
-async function configureProvidersFlow(state: SetupState, prompts: SetupPrompts): Promise<boolean> {
+async function configureProvidersFlow(
+  state: SetupState,
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+  fetchModelsFn: FetchModelsFn,
+): Promise<boolean> {
   while (true) {
+    renderMenuScreen(prompts, screen);
     const providers = effectiveProviders(state);
     const options: SelectOption<string>[] = [
       {
@@ -428,7 +619,7 @@ async function configureProvidersFlow(state: SetupState, prompts: SetupPrompts):
         const origin = isUserOverride ? "user override" : "shipped";
         return {
           value: `provider:${provider.id}`,
-          label: `${provider.id} (${provider.name})`,
+          label: formatProviderLabel(state, provider),
           hint: `${disabled ? "disabled" : "enabled"} | ${formatKeyHint(state, provider)} | ${origin}`,
         };
       }),
@@ -438,12 +629,13 @@ async function configureProvidersFlow(state: SetupState, prompts: SetupPrompts):
     const choice = await promptSelectOrCancel<string>(prompts, {
       message: "Configure providers",
       options,
+      backValue: "back",
     });
     if (choice === CANCEL_SENTINEL) return false;
     if (choice === "back") return true;
 
     if (choice === "add") {
-      const ok = await addCustomProviderFlow(state, prompts);
+      const ok = await addCustomProviderFlow(state, prompts, screen, fetchModelsFn);
       if (!ok) return false;
       continue;
     }
@@ -452,7 +644,7 @@ async function configureProvidersFlow(state: SetupState, prompts: SetupPrompts):
       const providerId = choice.slice("provider:".length);
       const selected = effectiveProviders(state).find((provider) => provider.id === providerId);
       if (!selected) continue;
-      const ok = await manageSingleProviderFlow(state, selected, prompts);
+      const ok = await manageSingleProviderFlow(state, selected, prompts, screen, fetchModelsFn);
       if (!ok) return false;
     }
   }
@@ -462,12 +654,15 @@ async function configureModelsFlow(
   state: SetupState,
   models: ModelRow[],
   prompts: SetupPrompts,
+  screen: SetupScreen,
 ): Promise<boolean> {
   const allActive = canonicalModels(models);
 
   while (true) {
+    renderMenuScreen(prompts, screen);
     const action = await prompts.select<"toggle_disabled" | "set_default" | "back">({
       message: "Configure models",
+      backValue: "back",
       options: [
         {
           value: "toggle_disabled",
@@ -487,10 +682,15 @@ async function configureModelsFlow(
 
     if (action === "toggle_disabled") {
       if (allActive.length === 0) {
-        prompts.note("No cached models found. Run `freerouter sync` first.", "Models");
+        pushNotice(screen, {
+          kind: "note",
+          message: "No cached models found. Run `freerouter sync` first.",
+          title: "Models",
+        });
         continue;
       }
 
+      renderMenuScreen(prompts, screen);
       const activeSet = new Set(allActive);
       const currentDisabledActive = state.config.disabled_models.filter((item) =>
         activeSet.has(item),
@@ -517,10 +717,15 @@ async function configureModelsFlow(
     if (action === "set_default") {
       const enabled = activeEnabledModels(state, models);
       if (enabled.length === 0 && !state.config.default_model) {
-        prompts.note("No active enabled models available.", "Default model");
+        pushNotice(screen, {
+          kind: "note",
+          message: "No active enabled models available.",
+          title: "Default model",
+        });
         continue;
       }
 
+      renderMenuScreen(prompts, screen);
       const options: SelectOption<string>[] = [
         ...enabled.map((canonical) => ({
           value: canonical,
@@ -536,6 +741,7 @@ async function configureModelsFlow(
       const chosen = await promptSelectOrCancel<string>(prompts, {
         message: "Select default model (free/default)",
         options,
+        backValue: "__back__",
       });
       if (chosen === CANCEL_SENTINEL) return false;
       if (chosen === "__back__") continue;
@@ -554,11 +760,13 @@ async function editCandidateListFlow(
   state: SetupState,
   models: ModelRow[],
   prompts: SetupPrompts,
+  screen: SetupScreen,
   allowDeleteRoute: boolean,
 ): Promise<{ action: "save"; list: string[] } | { action: "delete" } | { action: "cancel" }> {
   const list = [...initialList];
 
   while (true) {
+    renderMenuScreen(prompts, screen);
     const enabled = activeEnabledModels(state, models);
     const activeSet = new Set(canonicalModels(models));
     const options: SelectOption<string>[] = [
@@ -589,6 +797,7 @@ async function editCandidateListFlow(
     const action = await prompts.select<string>({
       message: title,
       options,
+      backValue: "back",
     });
     if (prompts.isCancel(action)) return { action: "cancel" };
     if (action === "back") return { action: "save", list };
@@ -601,11 +810,17 @@ async function editCandidateListFlow(
     if (action === "add") {
       const remaining = enabled.filter((item) => !list.includes(item));
       if (remaining.length === 0) {
-        prompts.note("No additional active enabled models available to add.", title);
+        pushNotice(screen, {
+          kind: "note",
+          message: "No additional active enabled models available to add.",
+          title,
+        });
         continue;
       }
+      renderMenuScreen(prompts, screen);
       const chosen = await promptSelectOrCancel<string>(prompts, {
         message: "Select model to append",
+        backValue: "__back__",
         options: [
           ...remaining.map((canonical) => ({ value: canonical, label: canonical })),
           { value: "__back__", label: "Back" },
@@ -619,8 +834,10 @@ async function editCandidateListFlow(
     }
 
     if (action === "move_up") {
+      renderMenuScreen(prompts, screen);
       const chosen = await prompts.select<string>({
         message: "Select entry to move up",
+        backValue: "__back__",
         options: [
           ...list.slice(1).map((entry, idx) => ({
             value: String(idx + 1),
@@ -643,8 +860,10 @@ async function editCandidateListFlow(
     }
 
     if (action === "remove") {
+      renderMenuScreen(prompts, screen);
       const chosen = await prompts.select<string>({
         message: "Select entry to remove",
+        backValue: "__back__",
         options: [
           ...list.map((entry, idx) => ({
             value: String(idx),
@@ -665,8 +884,10 @@ async function configureRoutingFlow(
   state: SetupState,
   models: ModelRow[],
   prompts: SetupPrompts,
+  screen: SetupScreen,
 ): Promise<boolean> {
   while (true) {
+    renderMenuScreen(prompts, screen);
     const routeNames = Object.keys(state.config.routes).sort((a, b) => a.localeCompare(b));
     const options: SelectOption<string>[] = [
       {
@@ -690,6 +911,7 @@ async function configureRoutingFlow(
     const choice = await promptSelectOrCancel<string>(prompts, {
       message: "Configure routing (chain & custom aliases)",
       options,
+      backValue: "back",
     });
     if (choice === CANCEL_SENTINEL) return false;
     if (choice === "back") return true;
@@ -701,6 +923,7 @@ async function configureRoutingFlow(
         state,
         models,
         prompts,
+        screen,
         false,
       );
       if (result.action === "cancel") return false;
@@ -711,6 +934,7 @@ async function configureRoutingFlow(
     }
 
     if (choice === "create_route") {
+      renderMenuScreen(prompts, screen);
       const nameRaw = await promptTextOrCancel(prompts, {
         message: "Route alias name (used as freerouter/<name>)",
         placeholder: "coding",
@@ -734,6 +958,7 @@ async function configureRoutingFlow(
         state,
         models,
         prompts,
+        screen,
         false,
       );
       if (result.action === "cancel") return false;
@@ -752,6 +977,7 @@ async function configureRoutingFlow(
         state,
         models,
         prompts,
+        screen,
         true,
       );
       if (result.action === "cancel") return false;
@@ -771,6 +997,8 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
   }
 
   const prompts = options.prompts ?? createClackPrompts();
+  const fetchModelsFn: FetchModelsFn =
+    options.fetchModelsFn ?? ((fetchOpts) => fetchProviderModels(fetchOpts));
   let configExisted = true;
   let config: Config;
   try {
@@ -783,15 +1011,16 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
       throw error;
     }
   }
+  const screen: SetupScreen = { notices: [] };
   const { providers, warnings, shippedIds, userIds } = await loadProviderSources();
   for (const warning of warnings) {
-    prompts.warn(warning);
+    pushNotice(screen, { kind: "warn", message: warning });
   }
 
   const db = openDatabase();
-  let models: ModelRow[];
+  let baseModels: ModelRow[];
   try {
-    models = listModels(db);
+    baseModels = listModels(db);
   } finally {
     db.close();
   }
@@ -817,14 +1046,18 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     envProviderIds,
   });
 
-  prompts.intro("FreeRouter Setup");
+  if (!prompts.clearScreen) {
+    prompts.intro("FreeRouter Setup");
+  }
 
   while (true) {
+    renderMenuScreen(prompts, screen);
     const allProviders = effectiveProviders(state);
+    const currentModels = mergeEffectiveModels(baseModels, state);
     const enabledProviderCount = allProviders.filter(
       (provider) => !state.config.disabled_providers.includes(provider.id),
     ).length;
-    const enabledModelCount = activeEnabledModels(state, models).length;
+    const enabledModelCount = activeEnabledModels(state, currentModels).length;
     const routeCount = Object.keys(state.config.routes).length;
 
     const choice = await prompts.select<
@@ -876,7 +1109,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "providers") {
-      const ok = await configureProvidersFlow(state, prompts);
+      const ok = await configureProvidersFlow(state, prompts, screen, fetchModelsFn);
       if (!ok) {
         prompts.outro("Cancelled. No changes were saved.");
         return { saved: false, cancelled: true };
@@ -885,7 +1118,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "models") {
-      const ok = await configureModelsFlow(state, models, prompts);
+      const ok = await configureModelsFlow(state, currentModels, prompts, screen);
       if (!ok) {
         prompts.outro("Cancelled. No changes were saved.");
         return { saved: false, cancelled: true };
@@ -894,7 +1127,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "routing") {
-      const ok = await configureRoutingFlow(state, models, prompts);
+      const ok = await configureRoutingFlow(state, currentModels, prompts, screen);
       if (!ok) {
         prompts.outro("Cancelled. No changes were saved.");
         return { saved: false, cancelled: true };
@@ -908,10 +1141,11 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "compression") {
-      prompts.note(
-        "Compression is not implemented yet. No compression setting was changed.",
-        "Compression",
-      );
+      pushNotice(screen, {
+        kind: "note",
+        message: "Compression is not implemented yet. No compression setting was changed.",
+        title: "Compression",
+      });
       continue;
     }
 
@@ -936,12 +1170,19 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
         prompts.outro("No changes needed; exited.");
         return { saved: false, cancelled: false };
       }
-      const result = await commitSetupState(state);
-      for (const warning of result.warnings) {
-        prompts.warn(warning);
+      try {
+        const result = await commitSetupState(state, options.commitOptions);
+        for (const warning of result.warnings) {
+          prompts.warn(warning);
+        }
+        prompts.outro("Configuration saved.");
+        return { saved: true, cancelled: false };
+      } catch (error) {
+        pushNotice(screen, {
+          kind: "error",
+          message: `Save failed: ${errorMessage(error)}`,
+        });
       }
-      prompts.outro("Configuration saved.");
-      return { saved: true, cancelled: false };
     }
   }
 }

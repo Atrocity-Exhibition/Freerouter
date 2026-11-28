@@ -9,12 +9,16 @@ import {
   validateNewProviderId,
   writeUserProvider,
 } from "../registry/user-providers";
+import { openDatabase } from "../store/db";
+import { upsertModels } from "../store/models";
+import type { NormalizedModel } from "../sync/normalize";
 import { errorMessage } from "../util/errors";
 import type { SetupState } from "./state";
 
 export interface CommitSetupOptions {
   userDir?: string;
   writeConfigFn?: (config: Config) => Promise<void>;
+  upsertModelsFn?: (providerId: string, models: NormalizedModel[], syncedAt: string) => void;
 }
 
 export interface CommitSetupResult {
@@ -96,6 +100,30 @@ export async function commitSetupState(
 
     const persistConfig = options.writeConfigFn ?? writeConfig;
     await persistConfig(validatedConfig);
+
+    if (state.stagedModels.size > 0) {
+      const syncedAt = new Date().toISOString();
+      try {
+        if (options.upsertModelsFn) {
+          for (const [providerId, models] of state.stagedModels.entries()) {
+            options.upsertModelsFn(providerId, models, syncedAt);
+          }
+        } else {
+          const db = openDatabase();
+          try {
+            for (const [providerId, models] of state.stagedModels.entries()) {
+              upsertModels(db, providerId, models, syncedAt);
+            }
+          } finally {
+            db.close();
+          }
+        }
+      } catch (error) {
+        warnings.push(
+          `Saved config and keys, but failed to cache synced models: ${errorMessage(error)}`,
+        );
+      }
+    }
 
     return {
       warnings,

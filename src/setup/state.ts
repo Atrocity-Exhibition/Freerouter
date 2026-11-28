@@ -1,6 +1,8 @@
 import type { Config } from "../config/schema";
 import { maskKey, type StagedKeyChange, type StoredKey } from "../keys/store";
 import type { Provider } from "../registry/schema";
+import type { ModelRow } from "../store/models";
+import type { NormalizedModel } from "../sync/normalize";
 
 export interface SetupState {
   initialConfig: Config;
@@ -11,6 +13,7 @@ export interface SetupState {
   stagedProviders: Map<string, Provider>;
   deletedProviders: Set<string>;
   stagedKeys: Map<string, StagedKeyChange>;
+  stagedModels: Map<string, NormalizedModel[]>;
   storedKeys: Map<string, StoredKey>;
   envProviderIds: Set<string>;
 }
@@ -66,6 +69,7 @@ export function createSetupState(input: CreateSetupStateInput): SetupState {
     stagedProviders: new Map(),
     deletedProviders: new Set(),
     stagedKeys: new Map(),
+    stagedModels: new Map(),
     storedKeys: new Map(input.storedKeys ?? []),
     envProviderIds: new Set(input.envProviderIds ?? []),
   };
@@ -75,6 +79,7 @@ export function hasUnsavedChanges(state: SetupState): boolean {
   if (state.stagedProviders.size > 0) return true;
   if (state.deletedProviders.size > 0) return true;
   if (state.stagedKeys.size > 0) return true;
+  if (state.stagedModels.size > 0) return true;
   return JSON.stringify(state.config) !== JSON.stringify(state.initialConfig);
 }
 
@@ -143,6 +148,49 @@ export function stageProviderKey(state: SetupState, id: string, key: string): vo
   state.stagedKeys.set(id, { action: "set", key });
 }
 
+export function stageProviderModels(
+  state: SetupState,
+  id: string,
+  models: NormalizedModel[],
+): void {
+  state.stagedModels.set(id, [...models]);
+}
+
+export function mergeEffectiveModels(
+  baseModels: ModelRow[],
+  state: SetupState,
+  nowIso = new Date().toISOString(),
+): ModelRow[] {
+  const removedProviders = new Set<string>();
+  for (const id of state.deletedProviders) {
+    if (!state.shippedProviderIds.has(id) && !state.stagedProviders.has(id)) {
+      removedProviders.add(id);
+    }
+  }
+
+  const kept = baseModels.filter(
+    (model) => !removedProviders.has(model.provider) && !state.stagedModels.has(model.provider),
+  );
+
+  for (const [provider, models] of state.stagedModels.entries()) {
+    if (removedProviders.has(provider)) continue;
+    for (const model of models) {
+      kept.push({
+        provider,
+        model_id: model.id,
+        context_length: model.contextLength,
+        supports_tools: model.supportsTools === null ? null : model.supportsTools ? 1 : 0,
+        synced_at: nowIso,
+      });
+    }
+  }
+
+  return kept.sort((a, b) => {
+    const providerCmp = a.provider.localeCompare(b.provider);
+    return providerCmp !== 0 ? providerCmp : a.model_id.localeCompare(b.model_id);
+  });
+}
+
 export function stageProviderAdd(state: SetupState, provider: Provider, key?: string): void {
   state.stagedProviders.set(provider.id, provider);
   state.deletedProviders.delete(provider.id);
@@ -158,6 +206,7 @@ export function stageProviderDelete(state: SetupState, id: string): void {
     !state.userProviderIds.has(id);
 
   state.stagedProviders.delete(id);
+  state.stagedModels.delete(id);
 
   if (state.userProviderIds.has(id)) {
     state.deletedProviders.add(id);

@@ -20,10 +20,13 @@ import {
   stageProviderAdd,
   stageProviderDelete,
   stageProviderKey,
+  stageProviderModels,
   toggleFallback,
   toggleModelDisabled,
   toggleProviderDisabled,
 } from "../../src/setup/state";
+import { openDatabase } from "../../src/store/db";
+import { listModels } from "../../src/store/models";
 
 let home: string;
 let userDir: string;
@@ -266,5 +269,58 @@ describe("setup state and commit", () => {
     await commitSetupState(state, { userDir });
     expect(existsSync(oldPath)).toBe(false);
     expect(existsSync(join(userDir, "mycustom.yaml"))).toBe(true);
+  });
+
+  it("stages synced models in memory and persists them to SQLite only on commit", async () => {
+    const initial = createDefaultConfig();
+    await writeConfig(initial);
+
+    const state = createSetupState({
+      config: initial,
+      providers: [baseProvider],
+    });
+
+    stageProviderModels(state, "alpha", [
+      { id: "fast:free", contextLength: 32768, supportsTools: true },
+    ]);
+    expect(hasUnsavedChanges(state)).toBe(true);
+
+    // Before commit, cache.db does not exist yet.
+    expect(existsSync(join(home, "cache.db"))).toBe(false);
+
+    await commitSetupState(state, { userDir });
+
+    const db = openDatabase();
+    try {
+      const cached = listModels(db, { provider: "alpha" });
+      expect(cached.map((m) => m.model_id)).toEqual(["fast:free"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("drops staged synced models if the provider is deleted before commit", async () => {
+    const initial = createDefaultConfig();
+    await writeConfig(initial);
+
+    const state = createSetupState({
+      config: initial,
+      providers: [baseProvider],
+      userProviderIds: new Set(["alpha"]),
+    });
+
+    stageProviderModels(state, "alpha", [
+      { id: "fast:free", contextLength: 32768, supportsTools: true },
+    ]);
+    stageProviderDelete(state, "alpha");
+
+    await commitSetupState(state, { userDir });
+
+    const db = openDatabase();
+    try {
+      expect(listModels(db, { provider: "alpha" })).toEqual([]);
+    } finally {
+      db.close();
+    }
   });
 });
