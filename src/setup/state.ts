@@ -112,6 +112,37 @@ export function effectiveProviders(state: SetupState): Provider[] {
   return Array.from(map.values()).sort((a, b) => a.id.localeCompare(b.id));
 }
 
+/**
+ * Fold committed staged changes into the base snapshot so subsequent real-time
+ * edits in the same setup session start from a clean diff.
+ */
+export function reconcileCommittedState(state: SetupState, baseModels: ModelRow[]): ModelRow[] {
+  const nextModels = mergeEffectiveModels(baseModels, state);
+  state.baseProviders = effectiveProviders(state);
+  for (const id of state.deletedProviders) {
+    state.userProviderIds.delete(id);
+  }
+  for (const id of state.stagedProviders.keys()) {
+    state.userProviderIds.add(id);
+  }
+  for (const [id, change] of state.stagedKeys.entries()) {
+    if (change.action === "delete") {
+      state.storedKeys.delete(id);
+    } else {
+      state.storedKeys.set(id, {
+        key: change.key,
+        source: state.storedKeys.get(id)?.source ?? "file",
+      });
+    }
+  }
+  state.stagedProviders.clear();
+  state.deletedProviders.clear();
+  state.stagedKeys.clear();
+  state.stagedModels.clear();
+  state.initialConfig = cloneConfig(state.config);
+  return nextModels;
+}
+
 export function effectiveKeyStatus(state: SetupState, providerId: string): EffectiveKeyStatus {
   const envOverridesStored = state.envProviderIds.has(providerId);
   const staged = state.stagedKeys.get(providerId);

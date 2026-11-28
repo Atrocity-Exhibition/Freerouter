@@ -95,23 +95,28 @@ describe("model picker state helpers", () => {
 });
 
 describe("runModelPicker", () => {
-  it("supports /, s search, space multi-select, x disable, d default, and t test", async () => {
+  it("supports s search (not /), space multi-select, x disable, d default, t test, and onChange", async () => {
     const { input, output, chunks } = createTestStreams();
     const onTest = vi.fn(async (models: string[]) =>
       models.map((model) => ({ model, ok: true, message: "ok (12ms): 2", latencyMs: 12 })),
     );
+    const changes: Array<{ disabled: string[]; defaultModel?: string }> = [];
 
     const pickerPromise = runModelPicker({
       models: ["alpha/a:free", "beta/b:free", "beta/c:free"],
       disabled: [],
       onTest,
+      onChange: (snapshot) => {
+        changes.push(snapshot);
+      },
       input,
       output,
       color: false,
     });
 
     await sendKeys(input, [
-      "/", // enter search with /
+      "/", // / should no longer trigger search
+      "s", // enter search with s
       "b",
       "e",
       "t",
@@ -129,14 +134,25 @@ describe("runModelPicker", () => {
     await sendKeys(input, [
       "x", // disable both selected beta models
       "d", // try setting disabled beta/c:free as default (should block)
+      "x", // re-enable selected models
+      "d", // set beta/c:free as default
       "q", // exit picker
     ]);
     const result = await pickerPromise;
     expect(result.cancelled).toBe(false);
     expect(onTest).toHaveBeenCalledWith(["beta/b:free", "beta/c:free"]);
-    expect(result.disabled).toEqual(["beta/b:free", "beta/c:free"]);
-    expect(result.defaultModel).toBeUndefined();
-    expect(chunks.join("")).toContain("Cannot set beta/c:free as default while it is disabled");
+    expect(result.disabled).toEqual([]);
+    expect(result.defaultModel).toBe("beta/c:free");
+    expect(changes).toEqual([
+      { disabled: ["beta/b:free", "beta/c:free"], defaultModel: undefined },
+      { disabled: [], defaultModel: undefined },
+      { disabled: [], defaultModel: "beta/c:free" },
+    ]);
+    const rendered = chunks.join("");
+    expect(rendered).toContain("↑/↓ move  •  space select  •  s search");
+    expect(rendered).toContain("d default  •  x disable  •  t test  •  enter/q back");
+    expect(rendered).not.toContain("s or /");
+    expect(rendered).toContain("Cannot set beta/c:free as default while it is disabled");
   });
 
   it("clears search with s + escape, sets default with d, and scrolls viewport", async () => {

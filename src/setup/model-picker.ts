@@ -13,6 +13,7 @@ export interface ModelPickerOptions {
   disabled: string[];
   defaultModel?: string;
   onTest: (models: string[]) => Promise<ModelPickerTestResult[]>;
+  onChange?: (snapshot: { disabled: string[]; defaultModel?: string }) => void | Promise<void>;
   input?: Readable & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown };
   output?: Writable & { isTTY?: boolean; columns?: number; rows?: number };
   color?: boolean;
@@ -106,13 +107,13 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
   const shown = state.filtered.length;
   const selectedCount = state.selected.size;
   const title = `FreeRouter models  ${shown}/${total} shown${selectedCount > 0 ? `  ${selectedCount} selected` : ""}`;
-  const help =
-    "↑/↓ move • space select • x disable • d default • t test • s or / search • enter done • q back";
+  const helpNav = "↑/↓ move  •  space select  •  s search";
+  const helpActions = "d default  •  x disable  •  t test  •  enter/q back";
   const searchLine = state.searching
     ? `Search: ${state.query}█`
     : state.query
-      ? `Search: ${state.query}  (s or / to edit, esc clears)`
-      : "Search: press s or /";
+      ? `Search: ${state.query}  (s to edit, esc clears)`
+      : "Search: press s";
 
   if (state.cursor < state.offset) {
     state.offset = state.cursor;
@@ -122,7 +123,14 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
   }
   state.offset = Math.max(0, Math.min(state.offset, Math.max(0, shown - viewport)));
 
-  const lines: string[] = [paint("1", title, color), paint("2", help, color), searchLine, ""];
+  const lines: string[] = [
+    paint("1", title, color),
+    paint("2", helpNav, color),
+    paint("2", helpActions, color),
+    searchLine,
+    "",
+  ];
+  const listStart = lines.length;
   const end = Math.min(shown, state.offset + viewport);
   for (let index = state.offset; index < end; index += 1) {
     const model = state.filtered[index];
@@ -148,7 +156,7 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
     lines.push(`  (no models match "${state.query}")`);
   }
   if (state.offset > 0) {
-    lines.splice(4, 0, paint("2", "  ↑ more", color));
+    lines.splice(listStart, 0, paint("2", "  ↑ more", color));
   }
   if (end < shown) {
     lines.push(paint("2", "  ↓ more", color));
@@ -194,6 +202,19 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
 
   return new Promise<ModelPickerResult>((resolve) => {
     let finished = false;
+    let pendingSave: Promise<void> = Promise.resolve();
+
+    const notifyChange = () => {
+      if (!options.onChange) return;
+      const snapshot = {
+        disabled: [...state.disabled].sort(),
+        defaultModel: state.defaultModel,
+      };
+      pendingSave = pendingSave.then(
+        () => Promise.resolve(options.onChange?.(snapshot)),
+        () => Promise.resolve(options.onChange?.(snapshot)),
+      );
+    };
 
     const finish = (cancelled: boolean) => {
       if (finished) return;
@@ -202,10 +223,12 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
       input.setRawMode?.(false);
       input.pause();
       output.write("\x1b[?25h\n");
-      resolve({
-        cancelled,
-        disabled: [...state.disabled].sort(),
-        defaultModel: state.defaultModel,
+      void pendingSave.finally(() => {
+        resolve({
+          cancelled,
+          disabled: [...state.disabled].sort(),
+          defaultModel: state.defaultModel,
+        });
       });
     };
 
@@ -228,6 +251,7 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         state.defaultModel = undefined;
         state.message += " Default model cleared because it was disabled.";
       }
+      notifyChange();
     };
 
     const setDefault = () => {
@@ -242,6 +266,7 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
       }
       state.defaultModel = model;
       state.message = `Default model: ${model}`;
+      notifyChange();
     };
 
     const toggleSelection = () => {
@@ -347,13 +372,6 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         }
       }
 
-      if (!key.ctrl && !key.meta && str === "/") {
-        state.searching = true;
-        state.message = undefined;
-        render(state, output, color, viewport);
-        return;
-      }
-
       switch (key.name) {
         case "up":
         case "k":
@@ -388,7 +406,6 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
           void runTests();
           return;
         case "s":
-        case "/":
           state.searching = true;
           state.message = undefined;
           break;

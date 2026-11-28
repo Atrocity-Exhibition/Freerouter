@@ -142,25 +142,29 @@ describe("freerouter setup command", () => {
     expect(existsSync(join(home, "keys.json"))).toBe(false);
   });
 
-  it("cancels cleanly without writing staged changes to disk", async () => {
+  it("exits cleanly without touching disk when no changes are made", async () => {
     const initial = createDefaultConfig();
     await writeConfig(initial);
 
-    const { prompts } = createScriptedPrompts([
-      "fallback",
-      "toggle", // toggles fallback in memory
-      "back",
+    const { prompts, selectOptionSnapshots } = createScriptedPrompts([
       "compression", // read-only notice
-      "cancel", // main menu cancel
-      true, // confirm discard unsaved changes
+      "exit", // main menu exit
     ]);
 
     const result = await runSetupSession({ isTty: true, prompts });
-    expect(result).toEqual({ saved: false, cancelled: true });
+    expect(result).toEqual({ saved: false, cancelled: false });
     expect(await loadConfig()).toEqual(initial);
+
+    const mainMenu = selectOptionSnapshots.find(
+      (s) => s.message === "Select configuration section",
+    );
+    const values = mainMenu?.options.map((o) => o.value) ?? [];
+    expect(values).toContain("exit");
+    expect(values).not.toContain("save");
+    expect(values).not.toContain("cancel");
   });
 
-  it("stages and commits provider, model, routing, and fallback edits end-to-end", async () => {
+  it("applies provider, model, routing, and fallback edits in real time", async () => {
     const initial = createDefaultConfig();
     await writeConfig(initial);
 
@@ -236,8 +240,8 @@ describe("freerouter setup command", () => {
       "back",
       "back",
       "compression",
-      // 5. Save and exit
-      "save",
+      // 5. Exit (settings are already applied)
+      "exit",
     ]);
 
     const { modelPicker, calls: pickerCalls } = createScriptedModelPicker({
@@ -299,7 +303,7 @@ describe("freerouter setup command", () => {
       "delete",
       true, // confirm deletion
       "back", // back from providers menu (provider gone)
-      "save",
+      "exit",
     ]);
 
     const result = await runSetupSession({ isTty: true, prompts });
@@ -389,7 +393,7 @@ describe("freerouter setup command", () => {
       "route:temp",
       "delete_route",
       "back",
-      "save",
+      "exit",
     ]);
 
     const result = await runSetupSession({
@@ -404,7 +408,7 @@ describe("freerouter setup command", () => {
     expect(saved.routes).toEqual({ coding: ["beta/m2:free", "beta/m1:free"] });
   });
 
-  it("shows [configured] in provider labels when an API key is configured", async () => {
+  it("omits provider status hints in the providers list and puts Set / replace API key first in provider actions", async () => {
     await writeConfig(createDefaultConfig());
     await writeUserProvider({
       id: "alpha",
@@ -428,12 +432,14 @@ describe("freerouter setup command", () => {
 
     const { prompts, selectOptionSnapshots } = createScriptedPrompts([
       "providers",
+      "provider:alpha",
       "back",
-      "cancel",
+      "back",
+      "exit",
     ]);
 
     const result = await runSetupSession({ isTty: true, prompts });
-    expect(result).toEqual({ saved: false, cancelled: true });
+    expect(result).toEqual({ saved: false, cancelled: false });
 
     const providerSelect = selectOptionSnapshots.find((s) => s.message === "Configure providers");
     expect(providerSelect).toBeDefined();
@@ -441,17 +447,31 @@ describe("freerouter setup command", () => {
     const betaOpt = providerSelect?.options.find((o) => o.value === "provider:beta");
     expect(alphaOpt?.label).toContain("[configured]");
     expect(betaOpt?.label).not.toContain("[configured]");
+    expect(alphaOpt?.hint).toBeUndefined();
+    expect(betaOpt?.hint).toBeUndefined();
+
+    const singleProviderSelect = selectOptionSnapshots.find(
+      (s) => s.message === "Manage provider: alpha (Alpha)",
+    );
+    expect(singleProviderSelect?.options.map((o) => o.value)).toEqual([
+      "key",
+      "toggle",
+      "sync",
+      "remove",
+      "back",
+    ]);
   });
 
-  it("keeps setup running with staged changes intact if Save and exit fails", async () => {
+  it("keeps setup running with an error notice if a real-time write fails and saves on retry", async () => {
     await writeConfig(createDefaultConfig());
 
     const { prompts, errors } = createScriptedPrompts([
       "fallback",
-      "toggle", // stage fallback = true
+      "toggle", // attempt 1: fails -> error notice
+      "toggle", // attempt 2 (false): succeeds
+      "toggle", // attempt 3 (true): succeeds
       "back",
-      "save", // first save fails
-      "save", // retry save succeeds
+      "exit",
     ]);
 
     let attempts = 0;
@@ -470,12 +490,12 @@ describe("freerouter setup command", () => {
     });
 
     expect(result).toEqual({ saved: true, cancelled: false });
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(3);
     expect(errors.some((e) => e.includes("disk is full"))).toBe(true);
     expect((await loadConfig()).fallback).toBe(true);
   });
 
-  it("auto-syncs free models when entering an API key and persists them only on Save", async () => {
+  it("auto-syncs and persists free models and keys immediately upon entering an API key", async () => {
     await writeConfig(createDefaultConfig());
     await writeUserProvider({
       id: "alpha",
@@ -492,7 +512,7 @@ describe("freerouter setup command", () => {
       { id: "paid-pro", contextLength: 8192, supportsTools: true },
     ];
 
-    const cancelRun = createScriptedPrompts([
+    const liveRun = createScriptedPrompts([
       "providers",
       "provider:alpha",
       "key",
@@ -500,39 +520,9 @@ describe("freerouter setup command", () => {
       "back",
       "back",
       "models",
-      "cancel",
-      true,
+      "exit",
     ]);
-    const cancelPicker = createScriptedModelPicker({
-      cancelled: false,
-      disabled: [],
-      defaultModel: "alpha/fast:free",
-    });
-
-    const cancelled = await runSetupSession({
-      isTty: true,
-      prompts: cancelRun.prompts,
-      modelPicker: cancelPicker.modelPicker,
-      fetchModelsFn: async () => syncedModels,
-    });
-    expect(cancelled).toEqual({ saved: false, cancelled: true });
-    expect(cancelPicker.calls[0]?.models).toEqual(["alpha/fast:free"]);
-
-    const dbAfterCancel = openDatabase();
-    expect(listModels(dbAfterCancel)).toEqual([]);
-    dbAfterCancel.close();
-
-    const saveRun = createScriptedPrompts([
-      "providers",
-      "provider:alpha",
-      "key",
-      "sk-alpha-new",
-      "back",
-      "back",
-      "models",
-      "save",
-    ]);
-    const savePicker = createScriptedModelPicker({
+    const livePicker = createScriptedModelPicker({
       cancelled: false,
       disabled: [],
       defaultModel: "alpha/fast:free",
@@ -540,8 +530,18 @@ describe("freerouter setup command", () => {
 
     const saved = await runSetupSession({
       isTty: true,
-      prompts: saveRun.prompts,
-      modelPicker: savePicker.modelPicker,
+      prompts: liveRun.prompts,
+      modelPicker: async (opts) => {
+        // Key and synced models must already be persisted before leaving setup.
+        const storedBeforeExit = await readStoredKeys(["alpha"]);
+        expect(storedBeforeExit.get("alpha")?.key).toBe("sk-alpha-new");
+        const dbBeforeExit = openDatabase();
+        expect(listModels(dbBeforeExit).map((m) => `${m.provider}/${m.model_id}`)).toEqual([
+          "alpha/fast:free",
+        ]);
+        dbBeforeExit.close();
+        return livePicker.modelPicker(opts);
+      },
       fetchModelsFn: async () => syncedModels,
     });
     expect(saved).toEqual({ saved: true, cancelled: false });
@@ -572,7 +572,7 @@ describe("freerouter setup command", () => {
       "sk-alpha-new",
       "back",
       "back",
-      "save",
+      "exit",
     ]);
 
     const result = await runSetupSession({
@@ -681,7 +681,7 @@ describe("freerouter setup command", () => {
       "providers",
       "back",
       "compression",
-      "cancel",
+      "exit",
     ]);
 
     const origIntro = prompts.intro;
@@ -704,7 +704,7 @@ describe("freerouter setup command", () => {
     };
 
     const result = await runSetupSession({ isTty: true, prompts });
-    expect(result).toEqual({ saved: false, cancelled: true });
+    expect(result).toEqual({ saved: false, cancelled: false });
 
     const clears = events.filter((e) => e === "clear").length;
     const intros = events.filter((e) => e.startsWith("intro:")).length;
@@ -764,9 +764,9 @@ describe("freerouter setup command", () => {
       "alpha/m4:free",
       "move_up",
       "2", // move 4th option (index 2 in chain) up ahead of 3rd option
-      "back", // Done -> commits default_model and chain to staged config
+      "back", // Done
       "back", // Back from fallback submenu
-      "save",
+      "exit",
     ]);
 
     const result = await runSetupSession({ isTty: true, prompts });

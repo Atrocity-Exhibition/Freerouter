@@ -24,6 +24,7 @@ import {
   effectiveProviders,
   hasUnsavedChanges,
   mergeEffectiveModels,
+  reconcileCommittedState,
   type SetupState,
   setAutoChain,
   setDefaultModel,
@@ -35,7 +36,6 @@ import {
   toggleFallback,
   toggleModelDisabled,
   toggleProviderDisabled,
-  unsavedChangeCount,
 } from "../../setup/state";
 import { openDatabase } from "../../store/db";
 import { listModels, type ModelRow } from "../../store/models";
@@ -284,7 +284,7 @@ async function autoSyncProvider(
     const listed = freeModels.length > 0 ? `: ${preview}${more}` : "";
     pushNotice(screen, {
       kind: "note",
-      message: `Synced ${freeModels.length} free / ${allModels.length} models for ${provider.id}${listed} (saved on Save and exit).`,
+      message: `Synced ${freeModels.length} free / ${allModels.length} models for ${provider.id}${listed}.`,
       title: provider.id,
     });
   } catch (error) {
@@ -373,11 +373,14 @@ async function promptPasswordOrCancel(
   return String(value);
 }
 
+type PersistSetupFn = () => Promise<boolean>;
+
 async function addCustomProviderFlow(
   state: SetupState,
   prompts: SetupPrompts,
   screen: SetupScreen,
   fetchModelsFn: FetchModelsFn,
+  persistSetup: PersistSetupFn,
 ): Promise<boolean> {
   renderMenuScreen(prompts, screen);
   const existingIds = new Set(effectiveProviders(state).map((provider) => provider.id));
@@ -511,6 +514,7 @@ async function addCustomProviderFlow(
   if (trimmedSecret.length > 0) {
     await autoSyncProvider(state, provider, trimmedSecret, screen, fetchModelsFn);
   }
+  await persistSetup();
   return true;
 }
 
@@ -520,6 +524,7 @@ async function manageSingleProviderFlow(
   prompts: SetupPrompts,
   screen: SetupScreen,
   fetchModelsFn: FetchModelsFn,
+  persistSetup: PersistSetupFn,
 ): Promise<boolean> {
   while (true) {
     const disabled = state.config.disabled_providers.includes(provider.id);
@@ -533,19 +538,19 @@ async function manageSingleProviderFlow(
     }
     renderMenuScreen(prompts, screen);
 
-    const action = await prompts.select<"toggle" | "key" | "sync" | "remove" | "back">({
+    const action = await prompts.select<"key" | "toggle" | "sync" | "remove" | "back">({
       message: `Manage provider: ${provider.id} (${provider.name})`,
       backValue: "back",
       options: [
         {
-          value: "toggle",
-          label: disabled ? "Enable locally" : "Disable locally",
-          hint: disabled ? "currently disabled" : "currently enabled",
-        },
-        {
           value: "key",
           label: "Set / replace API key",
           hint: formatKeyHint(state, provider),
+        },
+        {
+          value: "toggle",
+          label: disabled ? "Enable locally" : "Disable locally",
+          hint: disabled ? "currently disabled" : "currently enabled",
         },
         {
           value: "sync",
@@ -565,6 +570,7 @@ async function manageSingleProviderFlow(
 
     if (action === "toggle") {
       toggleProviderDisabled(state, provider.id);
+      await persistSetup();
       continue;
     }
 
@@ -579,6 +585,7 @@ async function manageSingleProviderFlow(
         continue;
       }
       await autoSyncProvider(state, provider, apiKey, screen, fetchModelsFn);
+      await persistSetup();
       continue;
     }
 
@@ -596,6 +603,7 @@ async function manageSingleProviderFlow(
       const trimmedSecret = secret.trim();
       stageProviderKey(state, provider.id, trimmedSecret);
       await autoSyncProvider(state, provider, trimmedSecret, screen, fetchModelsFn);
+      await persistSetup();
       continue;
     }
 
@@ -613,7 +621,7 @@ async function manageSingleProviderFlow(
           {
             value: "delete",
             label: "Delete stored key and local override",
-            hint: "permanent after Save and exit",
+            hint: "deletes stored key and local override immediately",
           },
           { value: "back", label: "Back" },
         ],
@@ -623,6 +631,7 @@ async function manageSingleProviderFlow(
 
       if (removalChoice === "disable") {
         toggleProviderDisabled(state, provider.id, true);
+        await persistSetup();
         continue;
       }
 
@@ -640,6 +649,7 @@ async function manageSingleProviderFlow(
           message: `${provider.key_env} is still set in your shell environment and cannot be unset by FreeRouter.`,
         });
       }
+      await persistSetup();
       return true;
     }
   }
@@ -650,6 +660,7 @@ async function configureProvidersFlow(
   prompts: SetupPrompts,
   screen: SetupScreen,
   fetchModelsFn: FetchModelsFn,
+  persistSetup: PersistSetupFn,
 ): Promise<boolean> {
   while (true) {
     renderMenuScreen(prompts, screen);
@@ -658,20 +669,12 @@ async function configureProvidersFlow(
       {
         value: "add",
         label: "Add custom provider",
-        hint: "stages a user YAML file under ~/.freerouter/providers/",
+        hint: "create a user YAML file under ~/.freerouter/providers/",
       },
-      ...providers.map((provider) => {
-        const disabled = state.config.disabled_providers.includes(provider.id);
-        const isUserOverride =
-          (state.userProviderIds.has(provider.id) && !state.deletedProviders.has(provider.id)) ||
-          state.stagedProviders.has(provider.id);
-        const origin = isUserOverride ? "user override" : "shipped";
-        return {
-          value: `provider:${provider.id}`,
-          label: formatProviderLabel(state, provider),
-          hint: `${disabled ? "disabled" : "enabled"} | ${formatKeyHint(state, provider)} | ${origin}`,
-        };
-      }),
+      ...providers.map((provider) => ({
+        value: `provider:${provider.id}`,
+        label: formatProviderLabel(state, provider),
+      })),
       { value: "back", label: "Back" },
     ];
 
@@ -684,7 +687,7 @@ async function configureProvidersFlow(
     if (choice === "back") return true;
 
     if (choice === "add") {
-      const ok = await addCustomProviderFlow(state, prompts, screen, fetchModelsFn);
+      const ok = await addCustomProviderFlow(state, prompts, screen, fetchModelsFn, persistSetup);
       if (!ok) return false;
       continue;
     }
@@ -693,7 +696,14 @@ async function configureProvidersFlow(
       const providerId = choice.slice("provider:".length);
       const selected = effectiveProviders(state).find((provider) => provider.id === providerId);
       if (!selected) continue;
-      const ok = await manageSingleProviderFlow(state, selected, prompts, screen, fetchModelsFn);
+      const ok = await manageSingleProviderFlow(
+        state,
+        selected,
+        prompts,
+        screen,
+        fetchModelsFn,
+        persistSetup,
+      );
       if (!ok) return false;
     }
   }
@@ -781,6 +791,7 @@ async function configureModelsFlow(
   models: ModelRow[],
   screen: SetupScreen,
   modelPicker: ModelPickerFn,
+  persistSetup: PersistSetupFn,
 ): Promise<boolean> {
   const pickerModels = canonicalModels(models);
   if (pickerModels.length === 0) {
@@ -792,23 +803,31 @@ async function configureModelsFlow(
     return true;
   }
 
+  const applySnapshot = async (snapshot: { disabled: string[]; defaultModel?: string }) => {
+    const nextDisabled = new Set(snapshot.disabled);
+    for (const canonical of pickerModels) {
+      toggleModelDisabled(state, canonical, nextDisabled.has(canonical));
+    }
+    if (snapshot.defaultModel !== state.config.default_model) {
+      setDefaultModel(state, snapshot.defaultModel);
+    }
+    if (hasUnsavedChanges(state)) {
+      await persistSetup();
+    }
+  };
+
   const result = await modelPicker({
     models: pickerModels,
     disabled: state.config.disabled_models,
     defaultModel: state.config.default_model,
     onTest: (targets) => testSetupModels(targets, state),
+    onChange: applySnapshot,
   });
   if (result.cancelled) {
     return false;
   }
 
-  const nextDisabled = new Set(result.disabled);
-  for (const canonical of pickerModels) {
-    toggleModelDisabled(state, canonical, nextDisabled.has(canonical));
-  }
-  if (result.defaultModel !== state.config.default_model) {
-    setDefaultModel(state, result.defaultModel);
-  }
+  await applySnapshot(result);
   return true;
 }
 
@@ -820,6 +839,7 @@ async function editCandidateListFlow(
   prompts: SetupPrompts,
   screen: SetupScreen,
   allowDeleteRoute: boolean,
+  onChange?: (list: string[]) => Promise<void>,
 ): Promise<{ action: "save"; list: string[] } | { action: "delete" } | { action: "cancel" }> {
   const list = [...initialList];
 
@@ -862,6 +882,7 @@ async function editCandidateListFlow(
     if (action === "delete_route") return { action: "delete" };
     if (action === "clear") {
       list.splice(0, list.length);
+      await onChange?.([...list]);
       continue;
     }
 
@@ -887,6 +908,7 @@ async function editCandidateListFlow(
       if (chosen === CANCEL_SENTINEL) return { action: "cancel" };
       if (chosen !== "__back__") {
         list.push(chosen);
+        await onChange?.([...list]);
       }
       continue;
     }
@@ -912,6 +934,7 @@ async function editCandidateListFlow(
         if (prev !== undefined && cur !== undefined) {
           list[idx - 1] = cur;
           list[idx] = prev;
+          await onChange?.([...list]);
         }
       }
       continue;
@@ -933,6 +956,7 @@ async function editCandidateListFlow(
       if (prompts.isCancel(chosen)) return { action: "cancel" };
       if (chosen !== "__back__") {
         list.splice(Number(chosen), 1);
+        await onChange?.([...list]);
       }
     }
   }
@@ -998,11 +1022,11 @@ async function editFallbackOrderFlow(
   models: ModelRow[],
   prompts: SetupPrompts,
   screen: SetupScreen,
+  persistSetup: PersistSetupFn,
 ): Promise<boolean> {
-  let defaultModel = state.config.default_model;
-  const chain = [...state.config.chain];
-
   while (true) {
+    const defaultModel = state.config.default_model;
+    const chain = state.config.chain;
     renderMenuScreen(prompts, screen);
     const enabled = activeEnabledModels(state, models);
     const activeSet = new Set(canonicalModels(models));
@@ -1054,14 +1078,11 @@ async function editFallbackOrderFlow(
       backValue: "back",
     });
     if (action === CANCEL_SENTINEL) return false;
-    if (action === "back") {
-      setDefaultModel(state, defaultModel);
-      setAutoChain(state, chain);
-      return true;
-    }
+    if (action === "back") return true;
 
     if (action === "clear") {
-      chain.splice(0, chain.length);
+      setAutoChain(state, []);
+      await persistSetup();
       continue;
     }
 
@@ -1078,8 +1099,13 @@ async function editFallbackOrderFlow(
         },
       );
       if (picked.action === "cancel") return false;
-      if (picked.action === "clear") defaultModel = undefined;
-      else if (picked.action === "pick") defaultModel = picked.value;
+      if (picked.action === "clear") {
+        setDefaultModel(state, undefined);
+        await persistSetup();
+      } else if (picked.action === "pick") {
+        setDefaultModel(state, picked.value);
+        await persistSetup();
+      }
       continue;
     }
 
@@ -1101,7 +1127,8 @@ async function editFallbackOrderFlow(
       );
       if (picked.action === "cancel") return false;
       if (picked.action === "pick") {
-        chain.push(picked.value);
+        setAutoChain(state, [...chain, picked.value]);
+        await persistSetup();
       }
       continue;
     }
@@ -1123,13 +1150,19 @@ async function editFallbackOrderFlow(
       );
       if (picked.action === "cancel") return false;
       if (picked.action === "clear" && existing !== undefined) {
-        chain.splice(idx, 1);
+        const next = [...chain];
+        next.splice(idx, 1);
+        setAutoChain(state, next);
+        await persistSetup();
       } else if (picked.action === "pick") {
-        if (idx < chain.length) {
-          chain[idx] = picked.value;
+        const next = [...chain];
+        if (idx < next.length) {
+          next[idx] = picked.value;
         } else {
-          chain.push(picked.value);
+          next.push(picked.value);
         }
+        setAutoChain(state, next);
+        await persistSetup();
       }
       continue;
     }
@@ -1150,11 +1183,14 @@ async function editFallbackOrderFlow(
       if (chosen === CANCEL_SENTINEL) return false;
       if (chosen !== "__back__") {
         const idx = Number(chosen);
-        const prev = chain[idx - 1];
-        const cur = chain[idx];
+        const next = [...chain];
+        const prev = next[idx - 1];
+        const cur = next[idx];
         if (prev !== undefined && cur !== undefined) {
-          chain[idx - 1] = cur;
-          chain[idx] = prev;
+          next[idx - 1] = cur;
+          next[idx] = prev;
+          setAutoChain(state, next);
+          await persistSetup();
         }
       }
       continue;
@@ -1175,7 +1211,10 @@ async function editFallbackOrderFlow(
       });
       if (chosen === CANCEL_SENTINEL) return false;
       if (chosen !== "__back__") {
-        chain.splice(Number(chosen), 1);
+        const next = [...chain];
+        next.splice(Number(chosen), 1);
+        setAutoChain(state, next);
+        await persistSetup();
       }
     }
   }
@@ -1186,6 +1225,7 @@ async function configureFallbackFlow(
   models: ModelRow[],
   prompts: SetupPrompts,
   screen: SetupScreen,
+  persistSetup: PersistSetupFn,
 ): Promise<boolean> {
   while (true) {
     renderMenuScreen(prompts, screen);
@@ -1218,11 +1258,12 @@ async function configureFallbackFlow(
 
     if (action === "toggle") {
       toggleFallback(state);
+      await persistSetup();
       continue;
     }
 
     if (action === "order") {
-      const ok = await editFallbackOrderFlow(state, models, prompts, screen);
+      const ok = await editFallbackOrderFlow(state, models, prompts, screen, persistSetup);
       if (!ok) return false;
     }
   }
@@ -1233,6 +1274,7 @@ async function configureRoutingFlow(
   models: ModelRow[],
   prompts: SetupPrompts,
   screen: SetupScreen,
+  persistSetup: PersistSetupFn,
 ): Promise<boolean> {
   while (true) {
     renderMenuScreen(prompts, screen);
@@ -1286,10 +1328,17 @@ async function configureRoutingFlow(
         prompts,
         screen,
         false,
+        async (nextList) => {
+          setNamedRoute(state, routeName, nextList);
+          await persistSetup();
+        },
       );
       if (result.action === "cancel") return false;
       if (result.action === "save") {
         setNamedRoute(state, routeName, result.list);
+        if (hasUnsavedChanges(state)) {
+          await persistSetup();
+        }
       }
       continue;
     }
@@ -1305,12 +1354,20 @@ async function configureRoutingFlow(
         prompts,
         screen,
         true,
+        async (nextList) => {
+          setNamedRoute(state, routeName, nextList);
+          await persistSetup();
+        },
       );
       if (result.action === "cancel") return false;
       if (result.action === "delete") {
         deleteNamedRoute(state, routeName);
+        await persistSetup();
       } else if (result.action === "save") {
         setNamedRoute(state, routeName, result.list);
+        if (hasUnsavedChanges(state)) {
+          await persistSetup();
+        }
       }
     }
   }
@@ -1327,13 +1384,11 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
   const fetchModelsFn: FetchModelsFn =
     options.fetchModelsFn ?? ((fetchOpts) => fetchProviderModels(fetchOpts));
   await warnLegacyKeyFile();
-  let configExisted = true;
   let config: Config;
   try {
     config = await loadConfig();
   } catch (error) {
     if (error instanceof ConfigNotFoundError) {
-      configExisted = false;
       config = createDefaultConfig();
     } else {
       throw error;
@@ -1371,9 +1426,36 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     envProviderIds,
   });
 
+  let anySaved = false;
+  const persistSetup: PersistSetupFn = async () => {
+    try {
+      const result = await commitSetupState(state, options.commitOptions);
+      for (const warning of result.warnings) {
+        pushNotice(screen, { kind: "warn", message: warning });
+      }
+      baseModels = reconcileCommittedState(state, baseModels);
+      anySaved = true;
+      return true;
+    } catch (error) {
+      pushNotice(screen, {
+        kind: "error",
+        message: `Save failed: ${errorMessage(error)}`,
+      });
+      return false;
+    }
+  };
+
   if (!prompts.clearScreen) {
     prompts.intro("FreeRouter Setup");
   }
+
+  const closeOutro = () => {
+    prompts.outro(
+      anySaved
+        ? "Setup closed. Restart `freerouter start` if it is running to load the new settings."
+        : "Setup closed.",
+    );
+  };
 
   while (true) {
     renderMenuScreen(prompts, screen);
@@ -1384,10 +1466,9 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     ).length;
     const enabledModelCount = activeEnabledModels(state, currentModels).length;
     const routeCount = Object.keys(state.config.routes).length;
-    const pendingChanges = unsavedChangeCount(state);
 
     const choice = await prompts.select<
-      "providers" | "models" | "routing" | "fallback" | "compression" | "save" | "cancel"
+      "providers" | "models" | "routing" | "fallback" | "compression" | "exit"
     >({
       message: "Select configuration section",
       options: [
@@ -1417,58 +1498,50 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
           hint: "unavailable",
         },
         {
-          value: "save",
-          label: "Save and exit",
-          hint: pendingChanges > 0 ? `modified: ${pendingChanges} change(s)` : "no changes",
-        },
-        {
-          value: "cancel",
-          label: "Cancel",
-          hint:
-            pendingChanges > 0
-              ? `discard ${pendingChanges} unsaved change(s)`
-              : "discard unsaved changes",
+          value: "exit",
+          label: "Exit",
+          hint: "changes apply in real time",
         },
       ],
     });
 
     if (prompts.isCancel(choice)) {
-      prompts.outro("Cancelled. No changes were saved.");
-      return { saved: false, cancelled: true };
+      closeOutro();
+      return { saved: anySaved, cancelled: true };
     }
 
     if (choice === "providers") {
-      const ok = await configureProvidersFlow(state, prompts, screen, fetchModelsFn);
+      const ok = await configureProvidersFlow(state, prompts, screen, fetchModelsFn, persistSetup);
       if (!ok) {
-        prompts.outro("Cancelled. No changes were saved.");
-        return { saved: false, cancelled: true };
+        closeOutro();
+        return { saved: anySaved, cancelled: true };
       }
       continue;
     }
 
     if (choice === "models") {
-      const ok = await configureModelsFlow(state, currentModels, screen, modelPicker);
+      const ok = await configureModelsFlow(state, currentModels, screen, modelPicker, persistSetup);
       if (!ok) {
-        prompts.outro("Cancelled. No changes were saved.");
-        return { saved: false, cancelled: true };
+        closeOutro();
+        return { saved: anySaved, cancelled: true };
       }
       continue;
     }
 
     if (choice === "routing") {
-      const ok = await configureRoutingFlow(state, currentModels, prompts, screen);
+      const ok = await configureRoutingFlow(state, currentModels, prompts, screen, persistSetup);
       if (!ok) {
-        prompts.outro("Cancelled. No changes were saved.");
-        return { saved: false, cancelled: true };
+        closeOutro();
+        return { saved: anySaved, cancelled: true };
       }
       continue;
     }
 
     if (choice === "fallback") {
-      const ok = await configureFallbackFlow(state, currentModels, prompts, screen);
+      const ok = await configureFallbackFlow(state, currentModels, prompts, screen, persistSetup);
       if (!ok) {
-        prompts.outro("Cancelled. No changes were saved.");
-        return { saved: false, cancelled: true };
+        closeOutro();
+        return { saved: anySaved, cancelled: true };
       }
       continue;
     }
@@ -1482,42 +1555,9 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
       continue;
     }
 
-    if (choice === "cancel") {
-      if (hasUnsavedChanges(state)) {
-        const confirmDiscard = await prompts.confirm({
-          message: "Discard unsaved changes?",
-          initialValue: false,
-        });
-        if (prompts.isCancel(confirmDiscard) || confirmDiscard) {
-          prompts.outro("Cancelled. No changes were saved.");
-          return { saved: false, cancelled: true };
-        }
-        continue;
-      }
-      prompts.outro("No changes were made.");
-      return { saved: false, cancelled: true };
-    }
-
-    if (choice === "save") {
-      if (!hasUnsavedChanges(state) && configExisted) {
-        prompts.outro("No changes needed; exited.");
-        return { saved: false, cancelled: false };
-      }
-      try {
-        const result = await commitSetupState(state, options.commitOptions);
-        for (const warning of result.warnings) {
-          prompts.warn(warning);
-        }
-        prompts.outro(
-          "Configuration saved. Restart `freerouter start` if it is running to load the new settings.",
-        );
-        return { saved: true, cancelled: false };
-      } catch (error) {
-        pushNotice(screen, {
-          kind: "error",
-          message: `Save failed: ${errorMessage(error)}`,
-        });
-      }
+    if (choice === "exit") {
+      closeOutro();
+      return { saved: anySaved, cancelled: false };
     }
   }
 }
