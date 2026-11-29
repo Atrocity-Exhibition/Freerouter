@@ -6,8 +6,9 @@ Gateway M4 reliability + key storage + interactive setup. Implemented: `init`,
 `setup`, `providers`, `sync`, `models`, `start`, `env`, `use`, `test`,
 `chain set|show|clear`, `status`, `token rotate`, `key set|rm|list`, provider
 schema/override, SQLite cache, persistent cooldowns and usage tracking,
-OS-keychain/local key-file storage, metadata-only request logs, fallback routing,
-custom named routes (`freerouter/<name>`), global disabled providers/models,
+OS-keychain/local key-file storage, metadata-only request logs, auto routing
+(`free/auto`) with custom named routes (`freerouter/<name>`), global disabled
+providers/models,
 and the gateway routes `/health`, `/v1/models`, `/v1/chat/completions`.
 Embeddings and prompt/response compression remain unimplemented. Do not claim
 unimplemented features work. If code and this file disagree, trust the code and
@@ -174,19 +175,30 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 
 ## Routing and streaming
 
-- Implemented aliases: `provider/model` selects directly; `free/default`
-  resolves to `default_model`; `free/auto` resolves to the first non-disabled,
-  non-cooling chain entry; `freerouter/<name>` resolves to the first active,
-  non-disabled, non-cooling entry in `config.routes[name]`.
+- Implemented aliases: `provider/model` selects directly; `free/auto` resolves
+  across all active, enabled cached models (excluding `auto_disabled`), trying
+  any `config.chain` entries first in priority order; `freerouter/<name>`
+  resolves to the first active, non-disabled, non-cooling entry in
+  `config.routes[name]`.
 - `free` and `freerouter` are reserved provider namespaces; `disabled_providers`
   and `disabled_models` block models globally across `/v1/models`,
-  `resolveModel()`, aliases, and fallback.
+  `resolveModel()`, and aliases, while `auto_disabled` excludes models from
+  `free/auto` only.
 - Split on the first slash only, so `provider/model/with/slashes` keeps the
   provider id and the full model id.
-- Fall back only before the first streamed byte. After streaming starts, pass
-  errors through; switching models mid-answer corrupts the output.
-- Explicit model requests do not fall back by default; aliases (`free/default`,
-  `free/auto`, `freerouter/<name>`) do. `fallback: true` enables explicit fallback.
+- Aliases (`free/auto`, `freerouter/<name>`) fall back through their list, but
+  only before the first streamed byte. After streaming starts, pass errors
+  through; switching models mid-answer corrupts the output.
+- Explicit model requests never fall back: the client asked for that model, and
+  silently swapping it can change tools, context, or vision. An unknown or
+  disabled explicit model returns 404 `model_not_found`.
+- `freerouter use <provider/model>` prepends the model to `config.chain`, making
+  it the first `free/auto` candidate (the effective primary model).
+- Routing strategies are configured per route (`auto_strategy` for `free/auto`,
+  `route_strategies[name]` for `freerouter/<name>`, defaulting to `priority`):
+  `priority`, `fill-first`, `auto` (live multi-factor scorer),
+  `context-optimized`, `least-used`, `lkgp`, `p2c`, `round-robin`, `random`, and
+  `strict-random`.
 - Forward the body unchanged except: strip the provider prefix and replace the
   auth header with the provider key. Drop the client `authorization`, `cookie`,
   `host`, `content-length`, `accept-encoding`, and hop-by-hop headers. Pass SSE
@@ -201,12 +213,12 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   `Authorization: Bearer <gateway_token>`; otherwise 401
   `invalid_gateway_token`.
 - `/v1/models` reads active, non-disabled cached models and returns
-  `provider/model` IDs. Aliases `free/default`, `free/auto`, and configured
-  `freerouter/<name>` routes appear when active, enabled, and non-cooling.
+  `provider/model` IDs. `free/auto` and configured `freerouter/<name>` routes
+  appear when active, enabled, and non-cooling.
 - Errors use the OpenAI error shape plus a `freerouter` field. Implemented codes:
   400 `invalid_request`, 401 `invalid_gateway_token`, 404 `model_not_found`, 424
   `provider_key_missing`, 502 `upstream_error`, 504 `upstream_timeout`.
-  `all_models_failed` is returned when every eligible fallback candidate fails.
+  `all_models_failed` is returned when every candidate in an alias route fails.
 - Upstream non-2xx responses pass through with their status and body.
 - Logs are metadata-only JSON lines in `~/.freerouter/logs/`, rotated daily,
   with 7 days kept.
@@ -220,6 +232,21 @@ Implemented: `init` (safe to re-run), `setup` (interactive configuration wizard)
 (`--prompt`, `--json`), `chain set|show|clear`, `status`, `token rotate`,
 `key set|rm|list` (`--json` on list). Running `freerouter` with no arguments in
 a TTY opens `setup`.
+
+`setup` → `Configure routing` edits `free/auto` and custom routes. `free/auto`
+includes all active enabled models by default (no Add option) and supports
+`Disable / enable models` (`auto_disabled`), `Priority order` (interactive
+order picker updating `config.chain` via grab/drop, `u`/`d`, `t` top, `b`
+bottom, `s` find, `r` reset), `Strategy` (`auto_strategy`), and `Update` (tests
+every active model with a `1+1` prompt and disables failures in `auto_disabled`).
+Each custom route has a model list (add, interactive reorder, remove, clear),
+`Strategy` (`route_strategies`), `Update` (removes failures from the route),
+and delete.
+`Import / export routes` reads and writes a JSON file
+(`{ "auto": [...], "auto_disabled": [...], "auto_strategy": "...", "routes": { "name": [...] }, "route_strategies": { "name": "..." } }`,
+default `~/.freerouter/routes.json`); import merges custom routes and their
+strategies by name and replaces `auto`/`auto_disabled`/`auto_strategy` when
+present.
 
 Planned: compression (shown as `not implemented` in `setup`). `sync` exits
 non-zero if every provider fails.

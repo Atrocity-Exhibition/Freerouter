@@ -15,13 +15,13 @@ import {
   effectiveProviders,
   hasUnsavedChanges,
   setAutoChain,
-  setDefaultModel,
+  setAutoStrategy,
   setNamedRoute,
+  setNamedRouteStrategy,
   stageProviderAdd,
   stageProviderDelete,
   stageProviderKey,
   stageProviderModels,
-  toggleFallback,
   toggleModelDisabled,
   toggleProviderDisabled,
 } from "../../src/setup/state";
@@ -68,10 +68,10 @@ describe("setup state and commit", () => {
 
     toggleProviderDisabled(state, "alpha");
     toggleModelDisabled(state, "alpha/foo:free");
-    setDefaultModel(state, "alpha/bar:free");
     setAutoChain(state, ["alpha/bar:free"]);
+    setAutoStrategy(state, "round-robin");
     setNamedRoute(state, "coding", ["alpha/bar:free"]);
-    toggleFallback(state);
+    setNamedRouteStrategy(state, "coding", "context-optimized");
 
     const custom: Provider = {
       id: "mycustom",
@@ -102,10 +102,10 @@ describe("setup state and commit", () => {
     const persisted = await loadConfig();
     expect(persisted.disabled_providers).toEqual(["alpha"]);
     expect(persisted.disabled_models).toEqual(["alpha/foo:free"]);
-    expect(persisted.default_model).toBe("alpha/bar:free");
     expect(persisted.chain).toEqual(["alpha/bar:free"]);
+    expect(persisted.auto_strategy).toBe("round-robin");
     expect(persisted.routes).toEqual({ gpt6: ["mycustom/gpt6"] });
-    expect(persisted.fallback).toBe(true);
+    expect(persisted.route_strategies).toEqual({});
 
     const stored = await readStoredKeys(["alpha", "mycustom"]);
     expect(stored.get("alpha")?.key).toBe("sk-alpha-key");
@@ -155,8 +155,6 @@ describe("setup state and commit", () => {
       },
       "sk-new-prov",
     );
-    toggleFallback(state, true);
-
     await expect(
       commitSetupState(state, {
         userDir,

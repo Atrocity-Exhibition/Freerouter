@@ -95,12 +95,12 @@ describe("model picker state helpers", () => {
 });
 
 describe("runModelPicker", () => {
-  it("supports s search (not /), space multi-select, x disable, d default, t test, and onChange", async () => {
+  it("supports s search (not /), space multi-select, x disable, d primary, t test, and onChange", async () => {
     const { input, output, chunks } = createTestStreams();
     const onTest = vi.fn(async (models: string[]) =>
       models.map((model) => ({ model, ok: true, message: "ok (12ms): 2", latencyMs: 12 })),
     );
-    const changes: Array<{ disabled: string[]; defaultModel?: string }> = [];
+    const changes: Array<{ disabled: string[]; primaryModel?: string }> = [];
 
     const pickerPromise = runModelPicker({
       models: ["alpha/a:free", "beta/b:free", "beta/c:free"],
@@ -133,36 +133,36 @@ describe("runModelPicker", () => {
 
     await sendKeys(input, [
       "x", // disable both selected beta models
-      "d", // try setting disabled beta/c:free as default (should block)
+      "d", // try setting disabled beta/c:free as primary (should block)
       "x", // re-enable selected models
-      "d", // set beta/c:free as default
+      "d", // set beta/c:free as primary
       "q", // exit picker
     ]);
     const result = await pickerPromise;
     expect(result.cancelled).toBe(false);
     expect(onTest).toHaveBeenCalledWith(["beta/b:free", "beta/c:free"]);
     expect(result.disabled).toEqual([]);
-    expect(result.defaultModel).toBe("beta/c:free");
+    expect(result.primaryModel).toBe("beta/c:free");
     expect(changes).toEqual([
-      { disabled: ["beta/b:free", "beta/c:free"], defaultModel: undefined },
-      { disabled: [], defaultModel: undefined },
-      { disabled: [], defaultModel: "beta/c:free" },
+      { disabled: ["beta/b:free", "beta/c:free"], primaryModel: undefined },
+      { disabled: [], primaryModel: undefined },
+      { disabled: [], primaryModel: "beta/c:free" },
     ]);
     const rendered = chunks.join("");
     expect(rendered).toContain("↑/↓ move  •  space select  •  s search");
-    expect(rendered).toContain("d default  •  x disable  •  t test  •  enter/q back");
+    expect(rendered).toContain("d primary  •  x disable  •  t test  •  enter/q back");
     expect(rendered).not.toContain("s or /");
-    expect(rendered).toContain("Cannot set beta/c:free as default while it is disabled");
+    expect(rendered).toContain("Cannot set beta/c:free as primary while it is disabled");
   });
 
-  it("clears search with s + escape, sets default with d, and scrolls viewport", async () => {
+  it("clears search with s + escape, sets primary with d, and scrolls viewport", async () => {
     const { input, output, chunks } = createTestStreams(15); // viewport = 5
     const models = Array.from({ length: 8 }, (_, idx) => `prov/model-${idx}:free`);
 
     const pickerPromise = runModelPicker({
       models,
       disabled: ["prov/model-0:free"],
-      defaultModel: "prov/model-0:free",
+      primaryModel: "prov/model-0:free",
       onTest: async () => [],
       input,
       output,
@@ -177,7 +177,7 @@ describe("runModelPicker", () => {
       { key: "\x1b", waitMs: 550 }, // escape clears search query and exits search mode (readline 500ms timeout)
       "\x1b[H", // home jumps back to top (prov/model-0:free)
       "j", // cursor -> 1 (prov/model-1:free)
-      "d", // set default -> prov/model-1:free
+      "d", // set primary -> prov/model-1:free
       "\x1b[B", // down -> 2
       "\x1b[B", // down -> 3
       "\x1b[B", // down -> 4
@@ -191,20 +191,20 @@ describe("runModelPicker", () => {
     expect(result).toEqual({
       cancelled: false,
       disabled: ["prov/model-0:free", "prov/model-6:free"],
-      defaultModel: "prov/model-1:free",
+      primaryModel: "prov/model-1:free",
     });
     const rendered = chunks.join("");
     expect(rendered).toContain("↑ more");
     expect(rendered).toContain("↓ more");
   });
 
-  it("clears defaultModel if the default model is disabled and cancels on Ctrl+C", async () => {
+  it("clears primaryModel if the primary model is disabled and cancels on Ctrl+C", async () => {
     const { input, output } = createTestStreams();
 
     const donePromise = runModelPicker({
       models: ["alpha/a:free"],
       disabled: [],
-      defaultModel: "alpha/a:free",
+      primaryModel: "alpha/a:free",
       onTest: async () => [],
       input,
       output,
@@ -215,7 +215,7 @@ describe("runModelPicker", () => {
     expect(doneResult).toEqual({
       cancelled: false,
       disabled: ["alpha/a:free"],
-      defaultModel: undefined,
+      primaryModel: undefined,
     });
 
     const cancelStreams = createTestStreams();

@@ -16,10 +16,11 @@ export function statusCommand(): Command {
         running: await isRunning(config.bind, config.port),
         bind: config.bind,
         port: config.port,
-        default_model: config.default_model ?? null,
         chain: config.chain,
+        auto_disabled: config.auto_disabled,
+        auto_strategy: config.auto_strategy,
         routes: Object.keys(config.routes),
-        fallback: config.fallback,
+        route_strategies: config.route_strategies,
         cooldowns: getActiveCooldowns(db),
         usage: getUsageStats(db, 1),
       };
@@ -31,14 +32,28 @@ export function statusCommand(): Command {
 
       const address = `http://${hostForUrl(config.bind)}:${config.port}`;
       console.log(`Gateway: ${status.running ? `running at ${address}` : `stopped (${address})`}`);
-      console.log(`Default model: ${status.default_model ?? "(unset)"}`);
+      const autoSummary = [
+        `strategy=${status.auto_strategy}`,
+        status.chain.length > 0
+          ? `all enabled (${status.chain.join(" -> ")} first)`
+          : "all enabled",
+        status.auto_disabled.length > 0 ? `${status.auto_disabled.length} disabled` : undefined,
+      ]
+        .filter((part): part is string => part !== undefined)
+        .join(", ");
+      console.log(`Auto route (free/auto): ${autoSummary}`);
       console.log(
-        `Fallback chain: ${status.chain.length > 0 ? status.chain.join(" -> ") : "(empty)"}`,
+        `Custom routes: ${
+          status.routes.length > 0
+            ? status.routes
+                .map((name) => {
+                  const strat = status.route_strategies[name] ?? "priority";
+                  return strat === "priority" ? name : `${name} (${strat})`;
+                })
+                .join(", ")
+            : "(none)"
+        }`,
       );
-      console.log(
-        `Custom routes: ${status.routes.length > 0 ? status.routes.join(", ") : "(none)"}`,
-      );
-      console.log(`Explicit-model fallback: ${status.fallback ? "enabled" : "disabled"}`);
       console.log(`Requests (last hour): ${status.usage.requests}`);
       const rate = `${(status.usage.error_rate * 100).toFixed(1)}%`;
       console.log(`Errors (last hour): ${status.usage.errors} (${rate})`);

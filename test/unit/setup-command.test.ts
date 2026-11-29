@@ -1,9 +1,9 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   runSetupSession,
   type SelectOption,
@@ -119,6 +119,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   delete process.env.FREEROUTER_HOME;
   delete process.env.FREEROUTER_KEY_STORE;
   delete process.env.MY_LOCAL_ENV_KEY;
@@ -221,19 +222,20 @@ describe("freerouter setup command", () => {
       "toggle",
       "back",
       "back",
-      // 2. Models: picker disables beta/m1:free and sets default beta/m2:free
+      // 2. Models: picker disables beta/m1:free and sets beta/m2:free as primary
       "models",
-      // 3. Routing & fallback: create custom route, enable explicit fallback, and set fallback order
+      // 3. Routing: create a custom route and build the free/auto list
       "routing",
-      "create_route",
+      "custom",
+      "create",
       "coding",
+      "list",
       "add",
       "beta/m2:free",
       "back",
-      "toggle_fallback",
-      "fallback_order",
-      "add",
-      "beta/m2:free",
+      "back",
+      "back",
+      "auto",
       "back",
       "back",
       "compression",
@@ -244,7 +246,7 @@ describe("freerouter setup command", () => {
     const { modelPicker, calls: pickerCalls } = createScriptedModelPicker({
       cancelled: false,
       disabled: ["beta/m1:free"],
-      defaultModel: "beta/m2:free",
+      primaryModel: "beta/m2:free",
     });
 
     const result = await runSetupSession({
@@ -258,15 +260,13 @@ describe("freerouter setup command", () => {
     expect(pickerCalls).toHaveLength(1);
     expect(pickerCalls[0]?.models).toEqual(["alpha/a1:free", "beta/m1:free", "beta/m2:free"]);
     expect(pickerCalls[0]?.disabled).toEqual([]);
-    expect(pickerCalls[0]?.defaultModel).toBeUndefined();
+    expect(pickerCalls[0]?.primaryModel).toBeUndefined();
 
     const saved = await loadConfig();
     expect(saved.disabled_providers).toEqual(["alpha"]);
     expect(saved.disabled_models).toEqual(["beta/m1:free"]);
-    expect(saved.default_model).toBe("beta/m2:free");
     expect(saved.chain).toEqual(["beta/m2:free"]);
     expect(saved.routes).toEqual({ coding: ["beta/m2:free"] });
-    expect(saved.fallback).toBe(true);
     expect("compression" in (saved as Record<string, unknown>)).toBe(false);
 
     const stored = await readStoredKeys(["myprov"]);
@@ -378,18 +378,21 @@ describe("freerouter setup command", () => {
       "back",
       "back",
       "routing",
+      "custom",
       "route:coding",
-      "move_up",
-      "1", // move beta/m2:free up to index 0
-      "back",
-      "create_route",
+      "list",
+      "reorder",
+      "back", // save the list
+      "back", // back from the route menu
+      "create",
       "temp",
+      "list",
       "add",
       "beta/m1:free",
-      "back",
-      "route:temp",
-      "delete_route",
-      "back",
+      "back", // save the list
+      "delete", // delete the temporary route
+      "back", // back from custom routes
+      "back", // back from routing
       "exit",
     ]);
 
@@ -397,6 +400,11 @@ describe("freerouter setup command", () => {
       isTty: true,
       prompts,
       fetchModelsFn: async () => [],
+      orderPicker: async ({ models, onChange }) => {
+        const reordered = [...models].reverse();
+        await onChange?.(reordered);
+        return { cancelled: false, list: reordered };
+      },
     });
     expect(result).toEqual({ saved: true, cancelled: false });
     expect(warnings.some((entry) => entry.includes("MY_LOCAL_ENV_KEY"))).toBe(true);
@@ -460,13 +468,21 @@ describe("freerouter setup command", () => {
   });
 
   it("keeps setup running with an error notice if a real-time write fails and saves on retry", async () => {
-    await writeConfig(createDefaultConfig());
+    await writeConfig({
+      ...createDefaultConfig(),
+      routes: { coding: ["alpha/m1:free"] },
+    });
 
     const { prompts, errors } = createScriptedPrompts([
       "routing",
-      "toggle_fallback", // attempt 1: fails -> error notice
-      "toggle_fallback", // attempt 2 (false): succeeds
-      "toggle_fallback", // attempt 3 (true): succeeds
+      "custom",
+      "route:coding",
+      "list",
+      "clear", // attempt 1: fails -> error notice
+      "clear", // attempt 2: succeeds
+      "back", // save -> attempt 3
+      "back",
+      "back",
       "back",
       "exit",
     ]);
@@ -489,7 +505,6 @@ describe("freerouter setup command", () => {
     expect(result).toEqual({ saved: true, cancelled: false });
     expect(attempts).toBe(3);
     expect(errors.some((e) => e.includes("disk is full"))).toBe(true);
-    expect((await loadConfig()).fallback).toBe(true);
   });
 
   it("auto-syncs and persists free models and keys immediately upon entering an API key", async () => {
@@ -522,7 +537,7 @@ describe("freerouter setup command", () => {
     const livePicker = createScriptedModelPicker({
       cancelled: false,
       disabled: [],
-      defaultModel: "alpha/fast:free",
+      primaryModel: "alpha/fast:free",
     });
 
     const saved = await runSetupSession({
@@ -542,7 +557,7 @@ describe("freerouter setup command", () => {
       fetchModelsFn: async () => syncedModels,
     });
     expect(saved).toEqual({ saved: true, cancelled: false });
-    expect((await loadConfig()).default_model).toBe("alpha/fast:free");
+    expect((await loadConfig()).chain).toEqual(["alpha/fast:free"]);
 
     const dbAfterSave = openDatabase();
     const persisted = listModels(dbAfterSave);
@@ -719,11 +734,8 @@ describe("freerouter setup command", () => {
     expect(events[compressionNoteIdx + 1]).toBe("select:Select configuration section");
   });
 
-  it("returns to provider menu on Esc or empty Enter when setting API key and hides default in models hint", async () => {
-    await writeConfig({
-      ...createDefaultConfig(),
-      default_model: "alpha/m1:free",
-    });
+  it("returns to provider menu on Esc or empty Enter when setting an API key", async () => {
+    await writeConfig(createDefaultConfig());
     await writeUserProvider({
       id: "alpha",
       name: "Alpha",
@@ -772,10 +784,9 @@ describe("freerouter setup command", () => {
     ]);
     const modelsOpt = mainMenu?.options.find((o) => o.value === "models");
     expect(modelsOpt?.hint).toBe("1 enabled");
-    expect(modelsOpt?.hint).not.toContain("default:");
   });
 
-  it("merges routing & fallback into one menu with enable/disable, fallback order, and custom routes", async () => {
+  it("configures free/auto exclusions and priority order without an Add model option", async () => {
     await writeConfig(createDefaultConfig());
     await writeUserProvider({
       id: "alpha",
@@ -803,49 +814,50 @@ describe("freerouter setup command", () => {
 
     const { prompts, selectOptionSnapshots } = createScriptedPrompts([
       "routing",
-      "toggle_fallback", // enable fallback
-      "fallback_order",
-      "default",
-      "alpha/m1:free",
-      "slot:0", // 2nd option
-      "alpha/m2:free",
-      "slot:1", // 3rd option
-      "alpha/m3:free",
-      "add", // 4th option ("Add more")
-      "alpha/m4:free",
-      "move_up",
-      "2", // move 4th option (index 2 in chain) up ahead of 3rd option
-      "back", // Done
-      "back", // Back from routing & fallback menu
+      "auto",
+      "disable",
+      ["alpha/m3:free"],
+      "priority",
+      "back", // back from free/auto
+      "back", // back from routing
       "exit",
     ]);
 
-    const result = await runSetupSession({ isTty: true, prompts });
+    let pickerReceived: string[] = [];
+    const result = await runSetupSession({
+      isTty: true,
+      prompts,
+      orderPicker: async ({ models, onChange }) => {
+        pickerReceived = [...models];
+        const next = ["alpha/m1:free", "alpha/m4:free", "alpha/m2:free"];
+        await onChange?.(next);
+        return { cancelled: false, list: next };
+      },
+    });
     expect(result).toEqual({ saved: true, cancelled: false });
+    expect(pickerReceived).toEqual(["alpha/m1:free", "alpha/m2:free", "alpha/m4:free"]);
 
-    const routingMenu = selectOptionSnapshots.find(
-      (s) => s.message === "Configure routing & fallback",
-    );
+    const routingMenu = selectOptionSnapshots.find((s) => s.message === "Configure routing");
     expect(routingMenu?.options.map((o) => o.value)).toEqual([
-      "toggle_fallback",
-      "fallback_order",
-      "create_route",
+      "auto",
+      "custom",
+      "import_export",
       "back",
     ]);
 
-    const orderMenu = selectOptionSnapshots.find((s) => s.message === "Fallback order");
-    expect(orderMenu?.options.map((o) => o.value)).toEqual([
-      "default",
-      "slot:0",
-      "slot:1",
-      "add",
+    const autoMenu = selectOptionSnapshots.find((s) => s.message.startsWith("free/auto"));
+    expect(autoMenu?.options.map((o) => o.value)).toEqual([
+      "disable",
+      "priority",
+      "strategy",
+      "update",
       "back",
     ]);
+    expect(autoMenu?.options.some((o) => o.value === "add")).toBe(false);
 
     const saved = await loadConfig();
-    expect(saved.fallback).toBe(true);
-    expect(saved.default_model).toBe("alpha/m1:free");
-    expect(saved.chain).toEqual(["alpha/m2:free", "alpha/m4:free", "alpha/m3:free"]);
+    expect(saved.auto_disabled).toEqual(["alpha/m3:free"]);
+    expect(saved.chain).toEqual(["alpha/m1:free", "alpha/m4:free", "alpha/m2:free"]);
   });
 
   it("hides cached models from unconfigured key_env providers in setup", async () => {
@@ -879,5 +891,188 @@ describe("freerouter setup command", () => {
     );
     expect(mainMenu?.options.find((o) => o.value === "models")?.hint).toBe("0 enabled");
     expect(notes.some((n) => n.includes("Add a provider API key first"))).toBe(true);
+  });
+
+  it("exports routing to JSON and imports it merged by route name", async () => {
+    await writeConfig({
+      ...createDefaultConfig(),
+      chain: ["alpha/m1:free"],
+      routes: { coding: ["alpha/m2:free"] },
+    });
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+
+    const exportPath = join(home, "exported-routes.json");
+    const exportRun = createScriptedPrompts([
+      "routing",
+      "import_export",
+      "export",
+      exportPath,
+      "back",
+      "back",
+      "exit",
+    ]);
+    await runSetupSession({ isTty: true, prompts: exportRun.prompts });
+    expect(JSON.parse(await readFile(exportPath, "utf8"))).toEqual({
+      auto: ["alpha/m1:free"],
+      auto_disabled: [],
+      auto_strategy: "priority",
+      routes: { coding: ["alpha/m2:free"] },
+      route_strategies: {},
+    });
+
+    const importPath = join(home, "imported-routes.json");
+    await writeFile(
+      importPath,
+      JSON.stringify({
+        auto: ["alpha/m3:free"],
+        auto_disabled: ["alpha/m1:free"],
+        auto_strategy: "lkgp",
+        routes: { coding: ["alpha/m4:free"], chat: ["alpha/m5:free"] },
+        route_strategies: { coding: "context-optimized" },
+      }),
+      "utf8",
+    );
+
+    const importRun = createScriptedPrompts([
+      "routing",
+      "import_export",
+      "import",
+      importPath,
+      "back",
+      "back",
+      "exit",
+    ]);
+    const result = await runSetupSession({ isTty: true, prompts: importRun.prompts });
+    expect(result).toEqual({ saved: true, cancelled: false });
+
+    const saved = await loadConfig();
+    expect(saved.chain).toEqual(["alpha/m3:free"]);
+    expect(saved.auto_disabled).toEqual(["alpha/m1:free"]);
+    expect(saved.auto_strategy).toBe("lkgp");
+    expect(saved.routes).toEqual({
+      coding: ["alpha/m4:free"],
+      chat: ["alpha/m5:free"],
+    });
+    expect(saved.route_strategies).toEqual({ coding: "context-optimized" });
+    expect(importRun.notes.some((n) => n.includes("Imported 1 prioritized auto model(s)"))).toBe(
+      true,
+    );
+  });
+
+  it("tests free/auto models on Update and disables the failing ones in auto_disabled", async () => {
+    await writeConfig({
+      ...createDefaultConfig(),
+      chain: ["alpha/m1:free", "alpha/m2:free"],
+    });
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+    await setStoredKey("alpha", "sk-alpha");
+
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "alpha",
+      [
+        { id: "m1:free", contextLength: 8192, supportsTools: true },
+        { id: "m2:free", contextLength: 8192, supportsTools: true },
+      ],
+      "2026-11-27T00:00:00Z",
+    );
+    db.close();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      const content = body.model === "m1:free" ? "2" : "3";
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const { prompts, notes } = createScriptedPrompts([
+      "routing",
+      "auto",
+      "update",
+      ["alpha/m2:free"],
+      "back",
+      "back",
+      "exit",
+    ]);
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: true, cancelled: false });
+    expect(notes.some((n) => n.includes("PASS  alpha/m1:free"))).toBe(true);
+    expect(notes.some((n) => n.includes("FAIL  alpha/m2:free"))).toBe(true);
+    expect(notes.some((n) => n.includes("Disabled 1 non-working model(s) in free/auto."))).toBe(
+      true,
+    );
+
+    const saved = await loadConfig();
+    expect(saved.auto_disabled).toEqual(["alpha/m2:free"]);
+  });
+
+  it("configures routing strategies per route for free/auto and custom routes", async () => {
+    await writeConfig({
+      ...createDefaultConfig(),
+      routes: { coding: ["alpha/m1:free", "alpha/m2:free"] },
+    });
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "alpha",
+      [
+        { id: "m1:free", contextLength: 8192, supportsTools: true },
+        { id: "m2:free", contextLength: 32768, supportsTools: true },
+      ],
+      "2026-11-27T00:00:00Z",
+    );
+    db.close();
+
+    const { prompts } = createScriptedPrompts([
+      "routing",
+      "auto",
+      "strategy",
+      "round-robin",
+      "back",
+      "custom",
+      "route:coding",
+      "strategy",
+      "context-optimized",
+      "back",
+      "back",
+      "back",
+      "exit",
+    ]);
+
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: true, cancelled: false });
+
+    const saved = await loadConfig();
+    expect(saved.auto_strategy).toBe("round-robin");
+    expect(saved.route_strategies).toEqual({ coding: "context-optimized" });
   });
 });

@@ -7,13 +7,13 @@ import { FreerouterError } from "../../util/errors";
 
 export function useCommand(): Command {
   return new Command("use")
-    .description("Set the default model")
+    .description("Set the primary model for free/auto")
     .argument("<model>", "model as provider/model")
     .option("--json", "print machine-readable output")
     .action(async (requested: string, options: { json?: boolean }) => {
       if (!isCanonicalModelId(requested)) {
         throw new FreerouterError(
-          `Default model must be a provider/model value, not an alias: "${requested}".`,
+          `Primary model must be a provider/model value, not an alias: "${requested}".`,
           2,
         );
       }
@@ -31,13 +31,19 @@ export function useCommand(): Command {
         throw new FreerouterError(resolved.message);
       }
 
-      const updated = { ...config, default_model: resolved.value.canonical };
+      const updated = {
+        ...config,
+        chain: [
+          resolved.value.canonical,
+          ...config.chain.filter((m) => m !== resolved.value.canonical),
+        ],
+      };
       await writeConfig(updated);
 
       if (options.json) {
-        console.log(JSON.stringify({ default_model: updated.default_model }, null, 2));
+        console.log(JSON.stringify({ chain: updated.chain }, null, 2));
         return;
       }
-      console.log(`Default model set to ${updated.default_model}`);
+      console.log(`Primary model set to ${resolved.value.canonical} (free/auto)`);
     });
 }

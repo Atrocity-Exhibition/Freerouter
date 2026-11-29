@@ -16,12 +16,14 @@ const config: Config = {
   bind: "127.0.0.1",
   gateway_token: "fr_test_token",
   chain: [],
+  auto_disabled: [],
+  auto_strategy: "priority",
   disabled_providers: [],
   disabled_models: [],
   routes: {},
+  route_strategies: {},
   sync_interval_hours: 6,
   log_level: "info",
-  fallback: false,
   request_timeout_ms: 1_000,
 };
 
@@ -101,10 +103,7 @@ describe("gateway", () => {
   });
 
   it("lists cached free models and aliases", async () => {
-    const app = appFor("http://127.0.0.1:1", {
-      default_model: "mock/chat:free",
-      chain: ["mock/chat:free"],
-    });
+    const app = appFor("http://127.0.0.1:1", { chain: ["mock/chat:free"] });
     const response = await app.request("http://localhost/v1/models", {
       headers: AUTH,
     });
@@ -115,7 +114,6 @@ describe("gateway", () => {
       "mock/backup:free",
       "mock/chat:free",
       "mock/with/slash:free",
-      "free/default",
       "free/auto",
     ]);
   });
@@ -180,13 +178,13 @@ describe("gateway", () => {
     expect(JSON.parse(server.requests[0]?.body ?? "{}").model).toBe("with/slash:free");
   });
 
-  it("resolves the free/default alias", async () => {
+  it("rejects the removed free/default alias", async () => {
     server = await startMockServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
     });
 
-    const app = appFor(server.url, { default_model: "mock/chat:free" });
+    const app = appFor(server.url, { chain: ["mock/chat:free"] });
     const response = await app.request("http://localhost/v1/chat/completions", {
       method: "POST",
       headers: { ...AUTH, "content-type": "application/json" },
@@ -196,9 +194,8 @@ describe("gateway", () => {
       }),
     });
 
-    expect(response.status).toBe(200);
-    expect(response.headers.get("x-freerouter-model")).toBe("mock/chat:free");
-    expect(JSON.parse(server.requests[0]?.body ?? "{}").model).toBe("chat:free");
+    expect(response.status).toBe(404);
+    expect(server.requests).toHaveLength(0);
   });
 
   it("falls back from a rate-limited alias and persists the cooldown", async () => {
@@ -233,7 +230,7 @@ describe("gateway", () => {
       res.writeHead(503);
       res.end(JSON.stringify({ error: "unavailable" }));
     });
-    const app = appFor(server.url, { fallback: false });
+    const app = appFor(server.url);
     const response = await app.request("http://localhost/v1/chat/completions", {
       method: "POST",
       headers: { ...AUTH, "content-type": "application/json" },
@@ -361,7 +358,6 @@ describe("gateway", () => {
   it("filters disabled models and providers from /v1/models and blocks them", async () => {
     const app = appFor("http://127.0.0.1:1", {
       disabled_models: ["mock/backup:free"],
-      default_model: "mock/backup:free",
     });
 
     const modelsResponse = await app.request("http://localhost/v1/models", {
@@ -369,7 +365,11 @@ describe("gateway", () => {
     });
     expect(modelsResponse.status).toBe(200);
     const modelsBody = (await modelsResponse.json()) as { data: { id: string }[] };
-    expect(modelsBody.data.map((m) => m.id)).toEqual(["mock/chat:free", "mock/with/slash:free"]);
+    expect(modelsBody.data.map((m) => m.id)).toEqual([
+      "mock/chat:free",
+      "mock/with/slash:free",
+      "free/auto",
+    ]);
 
     const chatResponse = await app.request("http://localhost/v1/chat/completions", {
       method: "POST",
@@ -437,6 +437,7 @@ describe("gateway", () => {
       chain: ["mock/chat:free", "mock/backup:free"],
       routes: { coding: ["mock/chat:free", "mock/backup:free"] },
       disabled_models: ["mock/backup:free"],
+      auto_disabled: ["mock/with/slash:free"],
     });
 
     const modelsResponse = await app.request("http://localhost/v1/models", {
@@ -452,6 +453,17 @@ describe("gateway", () => {
     });
     expect(coolingAuto.status).toBe(404);
 
+    // Direct call to an auto_disabled model still works.
+    const directAutoDisabled = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/with/slash:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(directAutoDisabled.status).toBe(502);
+
     const protoRoute = await app.request("http://localhost/v1/chat/completions", {
       method: "POST",
       headers: { ...AUTH, "content-type": "application/json" },
@@ -463,14 +475,17 @@ describe("gateway", () => {
     expect(protoRoute.status).toBe(404);
   });
 
-  it("returns a clear 404 when free/default is cooling down", async () => {
+  it("returns a clear 404 when free/auto is cooling down", async () => {
     setCooldown(db, "mock", "chat:free", 60, "rate_limit");
-    const app = appFor("http://127.0.0.1:1", { default_model: "mock/chat:free" });
+    const app = appFor("http://127.0.0.1:1", {
+      chain: ["mock/chat:free"],
+      disabled_models: ["mock/backup:free", "mock/with/slash:free"],
+    });
 
     const response = await app.request("http://localhost/v1/chat/completions", {
       method: "POST",
       headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({ model: "free/default", messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model: "free/auto", messages: [{ role: "user", content: "hi" }] }),
     });
 
     expect(response.status).toBe(404);
@@ -496,12 +511,42 @@ describe("gateway", () => {
     expect(route).toMatchObject({ context_length: 8_000, supports_tools: true });
   });
 
+  it("advertises free/auto when chain is empty and falls back across all active enabled models", async () => {
+    let calls = 0;
+    server = await startMockServer((_req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        res.writeHead(429, { "retry-after": "60" });
+        res.end(JSON.stringify({ error: "rate limited" }));
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: "auto-default-ok" } }] }));
+      }
+    });
+
+    const app = appFor(server.url, { chain: [], auto_disabled: ["mock/with/slash:free"] });
+    const modelsResponse = await app.request("http://localhost/v1/models", { headers: AUTH });
+    const modelsBody = (await modelsResponse.json()) as { data: { id: string }[] };
+    expect(modelsBody.data.map((m) => m.id)).toContain("free/auto");
+
+    const chatResponse = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ model: "free/auto", messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(chatResponse.status).toBe(200);
+    expect(chatResponse.headers.get("x-freerouter-model")).toBe("mock/chat:free");
+  });
+
   it("records a retried model once in the failure details", async () => {
     server = await startMockServer((_req, res) => {
       res.writeHead(503);
       res.end(JSON.stringify({ error: "unavailable" }));
     });
-    const app = appFor(server.url, { chain: ["mock/chat:free"] });
+    const app = appFor(server.url, {
+      chain: ["mock/chat:free"],
+      disabled_models: ["mock/backup:free", "mock/with/slash:free"],
+    });
 
     const response = await app.request("http://localhost/v1/chat/completions", {
       method: "POST",
@@ -515,5 +560,56 @@ describe("gateway", () => {
     };
     expect(body.freerouter.tried).toHaveLength(1);
     expect(body.freerouter.tried[0]?.model).toBe("mock/chat:free");
+  });
+
+  it("applies per-route strategies across gateway requests", async () => {
+    upsertModels(
+      db,
+      "mock",
+      [
+        { id: "small:free", contextLength: 4_096, supportsTools: true },
+        { id: "big:free", contextLength: 131_072, supportsTools: true },
+      ],
+      "2026-01-01T00:00:00.000Z",
+    );
+
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+    });
+
+    const app = appFor(server.url, {
+      chain: ["mock/small:free", "mock/big:free"],
+      auto_strategy: "round-robin",
+      routes: { longctx: ["mock/small:free", "mock/big:free"] },
+      route_strategies: { longctx: "context-optimized" },
+      disabled_models: ["mock/chat:free", "mock/backup:free", "mock/with/slash:free"],
+    });
+
+    // 3 successes on small:free, then 4th round-robin request rotates to big:free.
+    for (let i = 0; i < 4; i += 1) {
+      const res = await app.request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { ...AUTH, "content-type": "application/json" },
+        body: JSON.stringify({ model: "free/auto", messages: [{ role: "user", content: "hi" }] }),
+      });
+      expect(res.status).toBe(200);
+    }
+    const seenModels = server.requests.map(
+      (r) => (JSON.parse(r.body ?? "{}") as { model: string }).model,
+    );
+    expect(seenModels.slice(0, 4)).toEqual(["small:free", "small:free", "small:free", "big:free"]);
+
+    // Custom route uses context-optimized -> picks big:free (131k) first.
+    const routeRes = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "freerouter/longctx",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(routeRes.status).toBe(200);
+    expect(routeRes.headers.get("x-freerouter-model")).toBe("mock/big:free");
   });
 });

@@ -7,10 +7,10 @@ import { openDatabase } from "../../store/db";
 import { FreerouterError } from "../../util/errors";
 
 export function chainCommand(): Command {
-  const command = new Command("chain").description("Manage fallback model chain");
+  const command = new Command("chain").description("Manage free/auto priority order");
   command
     .command("set")
-    .description("Set fallback models")
+    .description("Set prioritized models for free/auto")
     .argument("<models...>", "models as provider/model")
     .action(async (models: string[]) => {
       const config = await loadConfig();
@@ -31,11 +31,11 @@ export function chainCommand(): Command {
         db.close();
       }
       await writeConfig({ ...config, chain: models });
-      console.log(`Fallback chain set to ${models.join(" -> ")}`);
+      console.log(`Auto route set to ${models.join(" -> ")}`);
     });
   command
     .command("show")
-    .description("Show fallback chain")
+    .description("Show the free/auto priority list")
     .option("--json", "print machine-readable output")
     .action(async (options: { json?: boolean }) => {
       const config = await loadConfig();
@@ -62,11 +62,11 @@ export function chainCommand(): Command {
     });
   command
     .command("clear")
-    .description("Clear fallback chain")
+    .description("Reset the free/auto priority list to default order")
     .action(async () => {
       const config = await loadConfig();
       await writeConfig({ ...config, chain: [] });
-      console.log("Fallback chain cleared");
+      console.log("Auto route cleared");
     });
   return command;
 }

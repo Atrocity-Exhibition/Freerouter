@@ -45,20 +45,20 @@ describe("isCanonicalModelId", () => {
 });
 
 describe("use command", () => {
-  it("rejects aliases without changing the default model", async () => {
+  it("rejects aliases without changing the auto route", async () => {
     for (const alias of ["free/auto", "free/default", "freerouter/coding"]) {
       await expect(useCommand().parseAsync(["node", "use", alias])).rejects.toBeInstanceOf(
         FreerouterError,
       );
     }
 
-    expect((await loadConfig()).default_model).toBeUndefined();
+    expect((await loadConfig()).chain).toEqual([]);
   });
 
-  it("sets a canonical model", async () => {
+  it("prepends a canonical model to the auto route", async () => {
     await useCommand().parseAsync(["node", "use", "groq/llama:free"]);
 
-    expect((await loadConfig()).default_model).toBe("groq/llama:free");
+    expect((await loadConfig()).chain).toEqual(["groq/llama:free"]);
   });
 });
 

@@ -39,32 +39,47 @@ export function isModelEnabled(config: Config, canonical: string): boolean {
   );
 }
 
+export function autoCandidates(db: DatabaseSync, config: Config): string[] {
+  const autoDisabled = new Set(config.auto_disabled);
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  for (const name of config.chain) {
+    if (autoDisabled.has(name) || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    result.push(name);
+  }
+
+  for (const row of listModels(db)) {
+    const canonical = `${row.provider}/${row.model_id}`;
+    if (seen.has(canonical) || autoDisabled.has(canonical) || !isModelEnabled(config, canonical)) {
+      continue;
+    }
+    seen.add(canonical);
+    result.push(canonical);
+  }
+
+  return result;
+}
+
 export function resolveModel(
   db: DatabaseSync,
   providers: Provider[],
   config: Config,
   requested: string,
 ): ResolveResult {
-  if (requested === "free/default") {
-    if (!config.default_model) {
-      return {
-        ok: false,
-        code: "model_not_found",
-        message: "No default model set. Run `freerouter use <provider/model>`.",
-      };
-    }
-    return resolveCanonicalModel(db, providers, config, config.default_model, requested);
-  }
-
   if (requested === "free/auto") {
-    if (config.chain.length === 0) {
+    const candidates = autoCandidates(db, config);
+    if (candidates.length === 0) {
       return {
         ok: false,
         code: "model_not_found",
-        message: "No chain configured. Run `freerouter chain set <provider/model>`.",
+        message: 'No active, enabled models available for "free/auto".',
       };
     }
-    return resolveFromCandidates(db, providers, config, config.chain, requested, "chain");
+    return resolveFromCandidates(db, providers, config, candidates, requested, "chain");
   }
 
   if (requested.startsWith("freerouter/")) {
@@ -111,34 +126,16 @@ export function prepareRoute(
   config: Config,
   requested: string,
 ): PrepareRouteResult {
-  if (requested === "free/default") {
-    if (!config.default_model) {
-      return {
-        ok: false,
-        code: "model_not_found",
-        message: "No default model set. Run `freerouter use <provider/model>`.",
-      };
-    }
-    return planFromNames(
-      db,
-      providers,
-      config,
-      requested,
-      [config.default_model, ...config.chain],
-      true,
-      "default",
-    );
-  }
-
   if (requested === "free/auto") {
-    if (config.chain.length === 0) {
+    const candidates = autoCandidates(db, config);
+    if (candidates.length === 0) {
       return {
         ok: false,
         code: "model_not_found",
-        message: "No chain configured. Run `freerouter chain set <provider/model>`.",
+        message: 'No active, enabled models available for "free/auto".',
       };
     }
-    return planFromNames(db, providers, config, requested, config.chain, true, "chain");
+    return planFromNames(db, providers, config, requested, candidates, true, "chain");
   }
 
   if (requested.startsWith("freerouter/")) {
@@ -162,14 +159,14 @@ export function prepareRoute(
     };
   }
 
-  // An explicit model must resolve before fallback is considered, so a typo
-  // never silently routes to the chain.
+  // Explicit models never fall back: the client asked for this model on
+  // purpose, and silently swapping it can change tools/context/vision. Resolve
+  // it first so an unknown or disabled model is a 404, not an empty plan.
   const resolved = resolveCanonicalModel(db, providers, config, requested, requested);
   if (!resolved.ok) {
     return resolved;
   }
-  const names = config.fallback ? [requested, ...config.chain] : [requested];
-  return planFromNames(db, providers, config, requested, names, config.fallback, "explicit");
+  return planFromNames(db, providers, config, requested, [requested], false, "explicit");
 }
 
 function planFromNames(
@@ -179,7 +176,7 @@ function planFromNames(
   requested: string,
   names: string[],
   allowFallback: boolean,
-  kind: "default" | "chain" | "route" | "explicit",
+  kind: "chain" | "route" | "explicit",
 ): PrepareRouteResult {
   const unique = [...new Set(names)];
   const candidates: ResolvedModel[] = [];
@@ -216,9 +213,9 @@ function planFromNames(
   return { ok: true, value: { requested, allowFallback, candidates, skipped } };
 }
 
-function noCandidatesMessage(kind: "default" | "chain" | "route", requested: string): string {
+function noCandidatesMessage(kind: "chain" | "route", requested: string): string {
   if (kind === "chain") {
-    return `No active, non-cooling models available in chain for "${requested}".`;
+    return `No active, non-cooling models available for "${requested}".`;
   }
   if (kind === "route") {
     return `No active, non-cooling models available for custom route "${requested}".`;
@@ -256,7 +253,7 @@ function resolveFromCandidates(
     code: "model_not_found",
     message:
       kind === "chain"
-        ? `No active, non-cooling models available in chain for "${requested}".`
+        ? `No active, non-cooling models available for "${requested}".`
         : `No active, non-cooling models available for custom route "${requested}".`,
   };
 }

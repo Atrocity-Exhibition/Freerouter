@@ -48,20 +48,18 @@ describe("status command", () => {
       ...createDefaultConfig(),
       port: 1,
       bind: "::1",
-      default_model: "groq/llama:free",
       chain: ["groq/llama:free"],
       routes: { coding: ["groq/llama:free"] },
-      fallback: true,
     });
 
     const lines = await captureLogs(() => statusCommand().parseAsync(["node", "status"]));
     const output = lines.join("\n");
 
     expect(output).toContain("Gateway: stopped (http://[::1]:1)");
-    expect(output).toContain("Default model: groq/llama:free");
-    expect(output).toContain("Fallback chain: groq/llama:free");
+    expect(output).toContain(
+      "Auto route (free/auto): strategy=priority, all enabled (groq/llama:free first)",
+    );
     expect(output).toContain("Custom routes: coding");
-    expect(output).toContain("Explicit-model fallback: enabled");
     expect(output).toContain("Errors (last hour): 0 (0.0%)");
     expect(output).toContain("Cooldowns: none");
   });
@@ -71,10 +69,8 @@ describe("status command", () => {
       ...createDefaultConfig(),
       port: 9999,
       bind: "0.0.0.0",
-      default_model: "groq/llama:free",
       chain: ["groq/llama:free"],
       routes: { coding: ["groq/llama:free"] },
-      fallback: true,
     });
 
     const lines = await captureLogs(() => statusCommand().parseAsync(["node", "status", "--json"]));
@@ -83,10 +79,10 @@ describe("status command", () => {
     expect(status).toMatchObject({
       bind: "0.0.0.0",
       port: 9999,
-      default_model: "groq/llama:free",
       chain: ["groq/llama:free"],
+      auto_strategy: "priority",
       routes: ["coding"],
-      fallback: true,
+      route_strategies: {},
     });
   });
 });

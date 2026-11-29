@@ -59,6 +59,7 @@ describe("config", () => {
     );
 
     const loaded = await loadConfig();
+    expect(loaded.auto_disabled).toEqual([]);
     expect(loaded.disabled_providers).toEqual([]);
     expect(loaded.disabled_models).toEqual([]);
     expect(loaded.routes).toEqual({});

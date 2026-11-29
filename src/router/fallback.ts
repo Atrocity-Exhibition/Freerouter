@@ -12,6 +12,7 @@ import type { Provider } from "../registry/schema";
 import { isCoolingDown, parseRetryAfter, setCooldown } from "../store/cooldowns";
 import { markModelInactive } from "../store/models";
 import { errorMessage } from "../util/errors";
+import { orderCandidates, routeStrategyFor, type StrategyRuntimeState } from "./strategy";
 
 export interface RouteOptions {
   db: DatabaseSync;
@@ -23,6 +24,8 @@ export interface RouteOptions {
   clientHeaders?: Headers;
   signal?: AbortSignal;
   invalidProviderKeys?: Map<string, string>;
+  strategyState?: StrategyRuntimeState;
+  rng?: () => number;
   onAttempt?: (attempt: {
     provider: string;
     modelId: string;
@@ -49,10 +52,20 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
   }
 
   const { allowFallback, candidates, skipped } = plan.value;
+  const ordered = allowFallback
+    ? orderCandidates({
+        strategy: routeStrategyFor(options.config, options.requested),
+        routeKey: options.requested,
+        candidates,
+        db: options.db,
+        runtime: options.strategyState,
+        rng: options.rng,
+      })
+    : candidates;
   const tried: Array<{ model: string; status?: number; error: string }> = [...skipped];
   const invalidProviders = new Set<string>();
 
-  if (candidates.length === 0) {
+  if (ordered.length === 0) {
     return {
       ok: false,
       status: 502,
@@ -62,7 +75,7 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
     };
   }
 
-  for (const candidate of candidates) {
+  for (const candidate of ordered) {
     const { provider, model, canonical } = candidate;
 
     if (isCoolingDown(options.db, provider.id, model.model_id)) {
@@ -140,6 +153,9 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
         latencyMs: Date.now() - attemptStartedAt,
       });
       if (result.response.ok) {
+        if (allowFallback) {
+          options.strategyState?.recordSuccess(options.requested, candidate, ordered.length);
+        }
         return { ok: true, value: result };
       }
       const status = result.response.status;

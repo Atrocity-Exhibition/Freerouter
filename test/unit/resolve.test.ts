@@ -25,12 +25,14 @@ const config: Config = {
   bind: "127.0.0.1",
   gateway_token: "fr_test_token",
   chain: [],
+  auto_disabled: [],
+  auto_strategy: "priority",
   disabled_providers: [],
   disabled_models: [],
   routes: {},
+  route_strategies: {},
   sync_interval_hours: 6,
   log_level: "info",
-  fallback: false,
   request_timeout_ms: 1_000,
 };
 
@@ -73,41 +75,52 @@ describe("resolveModel", () => {
     }
   });
 
-  it("resolves free/default from the configured default model", () => {
-    const result = resolveModel(
-      db,
-      [provider],
-      { ...config, default_model: "mock/chat:free" },
-      "free/default",
-    );
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.value.canonical).toBe("mock/chat:free");
-    }
-  });
-
-  it("resolves free/auto from the first chain entry", () => {
-    const result = resolveModel(
-      db,
-      [provider],
-      { ...config, chain: ["mock/chat:free"] },
-      "free/auto",
-    );
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.value.canonical).toBe("mock/chat:free");
-    }
-  });
-
-  it("explains when no default model is configured", () => {
+  it("rejects the removed free/default alias", () => {
     const result = resolveModel(db, [provider], config, "free/default");
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.message).toContain("No default model set");
+      expect(result.message).toContain("Unknown reserved alias");
     }
+  });
+
+  it("resolves free/auto to all active enabled models when chain is empty, respecting auto_disabled and chain priority", () => {
+    const defaultResult = resolveModel(db, [provider], config, "free/auto");
+    expect(defaultResult.ok).toBe(true);
+    if (defaultResult.ok) {
+      expect(defaultResult.value.canonical).toBe("mock/chat:free");
+    }
+
+    const prioritizedResult = resolveModel(
+      db,
+      [provider],
+      { ...config, chain: ["mock/with/slash:free"] },
+      "free/auto",
+    );
+    expect(prioritizedResult.ok).toBe(true);
+    if (prioritizedResult.ok) {
+      expect(prioritizedResult.value.canonical).toBe("mock/with/slash:free");
+    }
+
+    const autoDisabledOnly = resolveModel(
+      db,
+      [provider],
+      { ...config, auto_disabled: ["mock/chat:free"], chain: ["mock/chat:free"] },
+      "free/auto",
+    );
+    expect(autoDisabledOnly.ok).toBe(true);
+    if (autoDisabledOnly.ok) {
+      expect(autoDisabledOnly.value.canonical).toBe("mock/with/slash:free");
+    }
+
+    // auto_disabled only excludes from free/auto; direct calls and custom routes still resolve it.
+    const directResult = resolveModel(
+      db,
+      [provider],
+      { ...config, auto_disabled: ["mock/chat:free"] },
+      "mock/chat:free",
+    );
+    expect(directResult.ok).toBe(true);
   });
 
   it("rejects an unknown provider", () => {
@@ -256,20 +269,24 @@ describe("resolveModel", () => {
     }
   });
 
-  it("rejects free/default when default_model or its provider is disabled", () => {
+  it("rejects free/auto when all models or its provider are disabled", () => {
     const modelDisabled = resolveModel(
       db,
       [provider],
-      { ...config, default_model: "mock/chat:free", disabled_models: ["mock/chat:free"] },
-      "free/default",
+      {
+        ...config,
+        chain: ["mock/chat:free"],
+        disabled_models: ["mock/chat:free", "mock/with/slash:free"],
+      },
+      "free/auto",
     );
     expect(modelDisabled.ok).toBe(false);
 
     const providerDisabled = resolveModel(
       db,
       [provider],
-      { ...config, default_model: "mock/chat:free", disabled_providers: ["mock"] },
-      "free/default",
+      { ...config, chain: ["mock/chat:free"], disabled_providers: ["mock"] },
+      "free/auto",
     );
     expect(providerDisabled.ok).toBe(false);
   });

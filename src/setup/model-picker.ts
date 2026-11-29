@@ -11,9 +11,9 @@ export interface ModelPickerTestResult {
 export interface ModelPickerOptions {
   models: string[];
   disabled: string[];
-  defaultModel?: string;
+  primaryModel?: string;
   onTest: (models: string[]) => Promise<ModelPickerTestResult[]>;
-  onChange?: (snapshot: { disabled: string[]; defaultModel?: string }) => void | Promise<void>;
+  onChange?: (snapshot: { disabled: string[]; primaryModel?: string }) => void | Promise<void>;
   input?: Readable & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown };
   output?: Writable & { isTTY?: boolean; columns?: number; rows?: number };
   color?: boolean;
@@ -22,7 +22,7 @@ export interface ModelPickerOptions {
 export interface ModelPickerResult {
   cancelled: boolean;
   disabled: string[];
-  defaultModel?: string;
+  primaryModel?: string;
 }
 
 export type ModelPickerFn = (options: ModelPickerOptions) => Promise<ModelPickerResult>;
@@ -36,7 +36,7 @@ interface PickerState {
   searching: boolean;
   selected: Set<string>;
   disabled: Set<string>;
-  defaultModel?: string;
+  primaryModel?: string;
   results: Map<string, ModelPickerTestResult>;
   testing: boolean;
   message?: string;
@@ -44,7 +44,7 @@ interface PickerState {
 
 const KEYPRESS_STREAMS = new WeakSet<object>();
 
-function ensureKeypressEvents(input: Readable): void {
+export function ensureKeypressEvents(input: Readable): void {
   if (KEYPRESS_STREAMS.has(input)) {
     return;
   }
@@ -62,7 +62,7 @@ export function createPickerState(options: ModelPickerOptions): PickerState {
     searching: false,
     selected: new Set(),
     disabled: new Set(options.disabled),
-    defaultModel: options.defaultModel,
+    primaryModel: options.primaryModel,
     results: new Map(),
     testing: false,
   };
@@ -108,7 +108,7 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
   const selectedCount = state.selected.size;
   const title = `FreeRouter models  ${shown}/${total} shown${selectedCount > 0 ? `  ${selectedCount} selected` : ""}`;
   const helpNav = "↑/↓ move  •  space select  •  s search";
-  const helpActions = "d default  •  x disable  •  t test  •  enter/q back";
+  const helpActions = "d primary  •  x disable  •  t test  •  enter/q back";
   const searchLine = state.searching
     ? `Search: ${state.query}█`
     : state.query
@@ -138,8 +138,8 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
     const cursor = index === state.cursor ? ">" : " ";
     const selected = state.selected.has(model) ? "[x]" : "[ ]";
     const tags: string[] = [];
-    if (state.defaultModel === model) {
-      tags.push(paint("32", "[default]", color));
+    if (state.primaryModel === model) {
+      tags.push(paint("32", "[primary]", color));
     }
     if (state.disabled.has(model)) {
       tags.push(paint("33", "[disabled]", color));
@@ -171,7 +171,7 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
     const result = current ? state.results.get(current) : undefined;
     lines.push(
       current
-        ? `Current: ${current}${state.defaultModel === current ? " (default)" : ""}${result ? ` — ${result.message}` : ""}`
+        ? `Current: ${current}${state.primaryModel === current ? " (primary)" : ""}${result ? ` — ${result.message}` : ""}`
         : "No model selected",
     );
   }
@@ -208,7 +208,7 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
       if (!options.onChange) return;
       const snapshot = {
         disabled: [...state.disabled].sort(),
-        defaultModel: state.defaultModel,
+        primaryModel: state.primaryModel,
       };
       pendingSave = pendingSave.then(
         () => Promise.resolve(options.onChange?.(snapshot)),
@@ -227,7 +227,7 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         resolve({
           cancelled,
           disabled: [...state.disabled].sort(),
-          defaultModel: state.defaultModel,
+          primaryModel: state.primaryModel,
         });
       });
     };
@@ -247,9 +247,9 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         }
       }
       state.message = `${allDisabled ? "Enabled" : "Disabled"} ${targets.length} model(s).`;
-      if (state.defaultModel && state.disabled.has(state.defaultModel)) {
-        state.defaultModel = undefined;
-        state.message += " Default model cleared because it was disabled.";
+      if (state.primaryModel && state.disabled.has(state.primaryModel)) {
+        state.primaryModel = undefined;
+        state.message += " Primary model cleared because it was disabled.";
       }
       notifyChange();
     };
@@ -261,11 +261,11 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         return;
       }
       if (state.disabled.has(model)) {
-        state.message = `Cannot set ${model} as default while it is disabled. Press x to enable it first.`;
+        state.message = `Cannot set ${model} as primary while it is disabled. Press x to enable it first.`;
         return;
       }
-      state.defaultModel = model;
-      state.message = `Default model: ${model}`;
+      state.primaryModel = model;
+      state.message = `Primary model: ${model}`;
       notifyChange();
     };
 

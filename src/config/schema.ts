@@ -6,18 +6,35 @@ export const routeNameSchema = z
   .string()
   .regex(/^[a-zA-Z0-9._-]+$/, "Route name must contain only letters, digits, ., _, or -.");
 
+export const ROUTING_STRATEGIES = [
+  "priority",
+  "fill-first",
+  "auto",
+  "context-optimized",
+  "least-used",
+  "lkgp",
+  "p2c",
+  "round-robin",
+  "random",
+  "strict-random",
+] as const;
+
+export const routingStrategySchema = z.enum(ROUTING_STRATEGIES);
+export type RoutingStrategy = z.infer<typeof routingStrategySchema>;
+
 export const configSchema = z.object({
   port: z.number().int().min(1).max(65535),
   bind: z.string().min(1),
   gateway_token: z.string().regex(/^fr_[A-Za-z0-9_-]+$/),
-  default_model: z.string().min(1).optional(),
   chain: z.array(z.string().min(1)),
+  auto_disabled: z.array(z.string().min(1)).default([]),
+  auto_strategy: routingStrategySchema.default("priority"),
   disabled_providers: z.array(z.string().min(1)).default([]),
   disabled_models: z.array(z.string().min(1)).default([]),
   routes: z.record(routeNameSchema, z.array(z.string().min(1))).default({}),
+  route_strategies: z.record(routeNameSchema, routingStrategySchema).default({}),
   sync_interval_hours: z.number().positive(),
   log_level: logLevelSchema,
-  fallback: z.boolean(),
   request_timeout_ms: z.number().int().positive(),
 });
 
@@ -33,12 +50,14 @@ export function createDefaultConfig(): Config {
     bind: "127.0.0.1",
     gateway_token: generateGatewayToken(),
     chain: [],
+    auto_disabled: [],
+    auto_strategy: "priority",
     disabled_providers: [],
     disabled_models: [],
     routes: {},
+    route_strategies: {},
     sync_interval_hours: 6,
     log_level: "info",
-    fallback: false,
     request_timeout_ms: 60_000,
   };
 }

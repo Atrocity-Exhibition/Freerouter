@@ -3,4 +3,13 @@ dist/
 coverage/
 *.log
 .env
+.env.*
+!.env.example
 .freerouter/
+keys.json
+keys.enc
+cache.db*
+routes.json
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

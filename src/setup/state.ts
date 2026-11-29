@@ -1,4 +1,4 @@
-import type { Config } from "../config/schema";
+import type { Config, RoutingStrategy } from "../config/schema";
 import { maskKey, type StagedKeyChange, type StoredKey } from "../keys/store";
 import type { Provider } from "../registry/schema";
 import type { ModelRow } from "../store/models";
@@ -41,9 +41,11 @@ function cloneConfig(config: Config): Config {
   return {
     ...config,
     chain: [...config.chain],
+    auto_disabled: [...config.auto_disabled],
     disabled_providers: [...config.disabled_providers],
     disabled_models: [...config.disabled_models],
     routes: clonedRoutes,
+    route_strategies: { ...config.route_strategies },
   };
 }
 
@@ -282,28 +284,44 @@ export function toggleModelDisabled(
   return nextDisabled;
 }
 
-export function setDefaultModel(state: SetupState, canonicalModel?: string): void {
-  if (canonicalModel === undefined) {
-    delete state.config.default_model;
+export function toggleAutoModelDisabled(
+  state: SetupState,
+  canonicalModel: string,
+  disabled?: boolean,
+): boolean {
+  const currentlyDisabled = state.config.auto_disabled.includes(canonicalModel);
+  const nextDisabled = disabled ?? !currentlyDisabled;
+  if (nextDisabled) {
+    state.config.auto_disabled = uniqueSorted([...state.config.auto_disabled, canonicalModel]);
   } else {
-    state.config.default_model = canonicalModel;
+    state.config.auto_disabled = state.config.auto_disabled.filter(
+      (item) => item !== canonicalModel,
+    );
   }
+  return nextDisabled;
 }
 
 export function setAutoChain(state: SetupState, models: string[]): void {
   state.config.chain = [...models];
 }
 
+export function setAutoStrategy(state: SetupState, strategy: RoutingStrategy): void {
+  state.config.auto_strategy = strategy;
+}
+
 export function setNamedRoute(state: SetupState, name: string, models: string[]): void {
   state.config.routes[name] = [...models];
 }
 
-export function deleteNamedRoute(state: SetupState, name: string): void {
-  delete state.config.routes[name];
+export function setNamedRouteStrategy(
+  state: SetupState,
+  name: string,
+  strategy: RoutingStrategy,
+): void {
+  state.config.route_strategies[name] = strategy;
 }
 
-export function toggleFallback(state: SetupState, value?: boolean): boolean {
-  const next = value ?? !state.config.fallback;
-  state.config.fallback = next;
-  return next;
+export function deleteNamedRoute(state: SetupState, name: string): void {
+  delete state.config.routes[name];
+  delete state.config.route_strategies[name];
 }

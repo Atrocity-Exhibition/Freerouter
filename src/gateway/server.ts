@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import type { Config } from "../config/schema";
 import type { Provider } from "../registry/schema";
 import { routeChatCompletion } from "../router/fallback";
+import { StrategyRuntimeState } from "../router/strategy";
 import { listModels } from "../store/models";
 import { recordUsage } from "../store/usage";
 import { errorMessage } from "../util/errors";
@@ -20,6 +21,8 @@ export interface GatewayContext {
   providers: Provider[];
   db: DatabaseSync;
   providerKeys: Map<string, string>;
+  strategyState?: StrategyRuntimeState;
+  rng?: () => number;
 }
 
 export interface StartGatewayOptions extends GatewayContext {
@@ -31,6 +34,7 @@ export interface StartGatewayOptions extends GatewayContext {
 export function createGatewayApp(context: GatewayContext): Hono {
   const app = new Hono();
   const invalidProviderKeys = new Map<string, string>();
+  const strategyState = context.strategyState ?? new StrategyRuntimeState();
 
   app.get("/health", (c) => c.json({ status: "ok", version: VERSION }));
 
@@ -64,12 +68,7 @@ export function createGatewayApp(context: GatewayContext): Hono {
       };
     };
 
-    const defaultAlias = context.config.default_model ? aliasEntry("free/default") : undefined;
-    if (defaultAlias) {
-      data.push(defaultAlias);
-    }
-
-    const autoAlias = context.config.chain.length > 0 ? aliasEntry("free/auto") : undefined;
+    const autoAlias = aliasEntry("free/auto");
     if (autoAlias) {
       data.push(autoAlias);
     }
@@ -116,6 +115,8 @@ export function createGatewayApp(context: GatewayContext): Hono {
         clientHeaders: c.req.raw.headers,
         signal: c.req.raw.signal,
         invalidProviderKeys,
+        strategyState,
+        rng: context.rng,
         onAttempt: (attempt) =>
           recordUsage(context.db, {
             provider: attempt.provider,

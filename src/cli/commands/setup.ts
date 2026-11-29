@@ -3,7 +3,12 @@ import { styleText } from "node:util";
 import * as clack from "@clack/prompts";
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
-import { type Config, createDefaultConfig, routeNameSchema } from "../../config/schema";
+import {
+  type Config,
+  createDefaultConfig,
+  type RoutingStrategy,
+  routeNameSchema,
+} from "../../config/schema";
 import { forwardChatCompletion } from "../../gateway/chat";
 import { warnLegacyKeyFile } from "../../keys/key-file";
 import { readStoredKeys } from "../../keys/store";
@@ -11,12 +16,22 @@ import { isFreeModel } from "../../registry/free-rules";
 import { loadProviderSources } from "../../registry/load";
 import type { FreeRule, Provider } from "../../registry/schema";
 import { validateNewProviderId } from "../../registry/user-providers";
+import { listRoutingStrategies } from "../../router/strategy";
 import { type CommitSetupOptions, commitSetupState } from "../../setup/commit";
 import {
   type ModelPickerFn,
   type ModelPickerTestResult,
   runModelPicker,
 } from "../../setup/model-picker";
+import { type OrderPickerFn, runOrderPicker } from "../../setup/order-picker";
+import {
+  defaultRoutesPath,
+  mergeRoutes,
+  readRoutesFile,
+  resolveUserPath,
+  routesSnapshot,
+  writeRoutesFile,
+} from "../../setup/routes-io";
 import {
   createSetupState,
   deleteNamedRoute,
@@ -27,13 +42,14 @@ import {
   reconcileCommittedState,
   type SetupState,
   setAutoChain,
-  setDefaultModel,
+  setAutoStrategy,
   setNamedRoute,
+  setNamedRouteStrategy,
   stageProviderAdd,
   stageProviderDelete,
   stageProviderKey,
   stageProviderModels,
-  toggleFallback,
+  toggleAutoModelDisabled,
   toggleModelDisabled,
   toggleProviderDisabled,
 } from "../../setup/state";
@@ -93,6 +109,7 @@ export interface RunSetupOptions {
   commitOptions?: CommitSetupOptions;
   fetchModelsFn?: FetchModelsFn;
   modelPicker?: ModelPickerFn;
+  orderPicker?: OrderPickerFn;
 }
 
 export interface RunSetupResult {
@@ -818,13 +835,14 @@ async function configureModelsFlow(
     return true;
   }
 
-  const applySnapshot = async (snapshot: { disabled: string[]; defaultModel?: string }) => {
+  const applySnapshot = async (snapshot: { disabled: string[]; primaryModel?: string }) => {
     const nextDisabled = new Set(snapshot.disabled);
     for (const canonical of pickerModels) {
       toggleModelDisabled(state, canonical, nextDisabled.has(canonical));
     }
-    if (snapshot.defaultModel !== state.config.default_model) {
-      setDefaultModel(state, snapshot.defaultModel);
+    if (snapshot.primaryModel !== state.config.chain[0]) {
+      const rest = state.config.chain.filter((model) => model !== snapshot.primaryModel);
+      setAutoChain(state, snapshot.primaryModel ? [snapshot.primaryModel, ...rest] : rest);
     }
     if (hasUnsavedChanges(state)) {
       await persistSetup();
@@ -834,7 +852,7 @@ async function configureModelsFlow(
   const result = await modelPicker({
     models: pickerModels,
     disabled: state.config.disabled_models,
-    defaultModel: state.config.default_model,
+    primaryModel: state.config.chain[0],
     onTest: (targets) => testSetupModels(targets, state),
     onChange: applySnapshot,
   });
@@ -854,6 +872,7 @@ async function editCandidateListFlow(
   prompts: SetupPrompts,
   screen: SetupScreen,
   allowDeleteRoute: boolean,
+  orderPicker: OrderPickerFn,
   onChange?: (list: string[]) => Promise<void>,
 ): Promise<{ action: "save"; list: string[] } | { action: "delete" } | { action: "cancel" }> {
   const list = [...initialList];
@@ -869,7 +888,7 @@ async function editCandidateListFlow(
         hint: enabled.length > 0 ? "from active enabled models" : "no active models cached",
       },
       ...(list.length > 1
-        ? [{ value: "move_up", label: "Move entry up", hint: "reorder priority" }]
+        ? [{ value: "reorder", label: "Reorder models", hint: "grab & move with ↑/↓, t top, u/d" }]
         : []),
       ...(list.length > 0 ? [{ value: "remove", label: "Remove entry" }] : []),
       ...(list.length > 0 ? [{ value: "clear", label: "Clear all entries" }] : []),
@@ -928,30 +947,20 @@ async function editCandidateListFlow(
       continue;
     }
 
-    if (action === "move_up") {
-      renderMenuScreen(prompts, screen);
-      const chosen = await prompts.select<string>({
-        message: "Select entry to move up",
-        backValue: "__back__",
-        options: [
-          ...list.slice(1).map((entry, idx) => ({
-            value: String(idx + 1),
-            label: `${idx + 2}. ${entry}`,
-          })),
-          { value: "__back__", label: "Back" },
-        ],
-      });
-      if (prompts.isCancel(chosen)) return { action: "cancel" };
-      if (chosen !== "__back__") {
-        const idx = Number(chosen);
-        const prev = list[idx - 1];
-        const cur = list[idx];
-        if (prev !== undefined && cur !== undefined) {
-          list[idx - 1] = cur;
-          list[idx] = prev;
+    if (action === "reorder") {
+      const staleModels = new Set(list.filter((entry) => !activeSet.has(entry)));
+      const result = await orderPicker({
+        title,
+        models: list,
+        staleModels,
+        onChange: async (next) => {
+          list.splice(0, list.length, ...next);
           await onChange?.([...list]);
-        }
-      }
+        },
+      });
+      if (result.cancelled) return { action: "cancel" };
+      list.splice(0, list.length, ...result.list);
+      await onChange?.([...list]);
       continue;
     }
 
@@ -977,326 +986,496 @@ async function editCandidateListFlow(
   }
 }
 
-function ordinal(n: number): string {
-  const mod100 = n % 100;
-  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
-  const mod10 = n % 10;
-  if (mod10 === 1) return `${n}st`;
-  if (mod10 === 2) return `${n}nd`;
-  if (mod10 === 3) return `${n}rd`;
-  return `${n}th`;
+function routeHint(list: string[]): string {
+  return list.length > 0 ? list.join(" -> ") : "empty";
 }
 
-async function pickFallbackModel(
-  message: string,
-  candidates: string[],
+async function updateRouteModelsFlow(
+  list: string[],
+  state: SetupState,
   prompts: SetupPrompts,
   screen: SetupScreen,
-  options: { current?: string; allowClear?: boolean; clearLabel?: string } = {},
-): Promise<
-  | { action: "pick"; value: string }
-  | { action: "clear" }
-  | { action: "back" }
-  | { action: "cancel" }
-> {
-  if (candidates.length === 0 && !options.current) {
+  onChange: (list: string[]) => Promise<void>,
+): Promise<"done" | "cancel"> {
+  if (list.length === 0) {
     pushNotice(screen, {
       kind: "note",
-      message: "No active enabled models available.",
-      title: "Fallback order",
+      message: "This route is empty. Add models before testing.",
+      title: "Update",
     });
-    return { action: "back" };
+    return "done";
   }
 
   renderMenuScreen(prompts, screen);
-  const selectOptions: SelectOption<string>[] = [
-    ...candidates.map((canonical) => ({
-      value: canonical,
-      label: canonical,
-      hint: options.current === canonical ? "current" : undefined,
-    })),
-    ...(options.allowClear && options.current
-      ? [{ value: "__clear__", label: options.clearLabel ?? "Clear this slot" }]
-      : []),
-    { value: "__back__", label: "Back" },
-  ];
+  prompts.note(
+    `Testing ${list.length} model(s) with: ${MODEL_TEST_PROMPT}\nThis makes one real request per model.`,
+    "Update",
+  );
+  const results = await testSetupModels(list, state);
+  const passed = results.filter((result) => result.ok).length;
+  prompts.note(
+    results
+      .map((result) => `${result.ok ? "PASS" : "FAIL"}  ${result.model}  ${result.message}`)
+      .join("\n"),
+    `Results: ${passed}/${results.length} passed`,
+  );
 
-  const chosen = await promptSelectOrCancel<string>(prompts, {
-    message,
-    options: selectOptions,
-    backValue: "__back__",
+  const failing = results.filter((result) => !result.ok).map((result) => result.model);
+  if (failing.length === 0) {
+    pushNotice(screen, {
+      kind: "note",
+      message: "All models passed. Nothing to remove.",
+      title: "Update",
+    });
+    return "done";
+  }
+
+  renderMenuScreen(prompts, screen);
+  const chosen = await prompts.multiselect<string>({
+    message: `Remove non-working models (${failing.length} failed)`,
+    options: failing.map((model) => ({ value: model, label: model })),
+    initialValues: failing,
+    required: false,
   });
-  if (chosen === CANCEL_SENTINEL) return { action: "cancel" };
-  if (chosen === "__back__") return { action: "back" };
-  if (chosen === "__clear__") return { action: "clear" };
-  return { action: "pick", value: chosen };
+  if (prompts.isCancel(chosen) || !Array.isArray(chosen)) return "cancel";
+  if (chosen.length === 0) return "done";
+
+  const removed = new Set(chosen);
+  await onChange(list.filter((model) => !removed.has(model)));
+  pushNotice(screen, {
+    kind: "note",
+    message: `Removed ${chosen.length} non-working model(s).`,
+    title: "Update",
+  });
+  return "done";
 }
 
-async function editFallbackOrderFlow(
+function activeAutoModels(state: SetupState, models: ModelRow[]): string[] {
+  const enabled = activeEnabledModels(state, models);
+  const enabledSet = new Set(enabled);
+  const autoDisabled = new Set(state.config.auto_disabled);
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+
+  for (const canonical of state.config.chain) {
+    if (!enabledSet.has(canonical) || autoDisabled.has(canonical) || seen.has(canonical)) {
+      continue;
+    }
+    seen.add(canonical);
+    ordered.push(canonical);
+  }
+
+  for (const canonical of enabled) {
+    if (autoDisabled.has(canonical) || seen.has(canonical)) {
+      continue;
+    }
+    seen.add(canonical);
+    ordered.push(canonical);
+  }
+
+  return ordered;
+}
+
+async function editAutoPriorityFlow(
+  state: SetupState,
+  models: ModelRow[],
+  screen: SetupScreen,
+  orderPicker: OrderPickerFn,
+  persistSetup: PersistSetupFn,
+): Promise<"done" | "cancel"> {
+  const ordered = activeAutoModels(state, models);
+  if (ordered.length < 2 && state.config.chain.length === 0) {
+    pushNotice(screen, {
+      kind: "note",
+      message: "Need at least 2 active models in free/auto to reorder.",
+      title: "Priority order",
+    });
+    return "done";
+  }
+
+  const result = await orderPicker({
+    title: "free/auto priority order",
+    models: ordered,
+    onChange: async (next) => {
+      setAutoChain(state, next);
+      await persistSetup();
+    },
+    onReset: async () => {
+      setAutoChain(state, []);
+      await persistSetup();
+      return activeAutoModels(state, models);
+    },
+  });
+  if (result.cancelled) return "cancel";
+
+  if (!result.reset && JSON.stringify(result.list) !== JSON.stringify(ordered)) {
+    setAutoChain(state, result.list);
+    await persistSetup();
+  }
+  return "done";
+}
+
+async function updateAutoRouteModelsFlow(
   state: SetupState,
   models: ModelRow[],
   prompts: SetupPrompts,
   screen: SetupScreen,
   persistSetup: PersistSetupFn,
-): Promise<boolean> {
+): Promise<"done" | "cancel"> {
+  const list = activeAutoModels(state, models);
+  if (list.length === 0) {
+    pushNotice(screen, {
+      kind: "note",
+      message: "No active models in free/auto to test.",
+      title: "Update",
+    });
+    return "done";
+  }
+
+  renderMenuScreen(prompts, screen);
+  prompts.note(
+    `Testing ${list.length} model(s) with: ${MODEL_TEST_PROMPT}\nThis makes one real request per model.`,
+    "Update",
+  );
+  const results = await testSetupModels(list, state);
+  const passed = results.filter((result) => result.ok).length;
+  prompts.note(
+    results
+      .map((result) => `${result.ok ? "PASS" : "FAIL"}  ${result.model}  ${result.message}`)
+      .join("\n"),
+    `Results: ${passed}/${results.length} passed`,
+  );
+
+  const failing = results.filter((result) => !result.ok).map((result) => result.model);
+  if (failing.length === 0) {
+    pushNotice(screen, {
+      kind: "note",
+      message: "All models passed. Nothing to disable.",
+      title: "Update",
+    });
+    return "done";
+  }
+
+  renderMenuScreen(prompts, screen);
+  const chosen = await prompts.multiselect<string>({
+    message: `Disable non-working models in free/auto (${failing.length} failed)`,
+    options: failing.map((model) => ({ value: model, label: model })),
+    initialValues: failing,
+    required: false,
+  });
+  if (prompts.isCancel(chosen) || !Array.isArray(chosen)) return "cancel";
+  if (chosen.length === 0) return "done";
+
+  for (const model of chosen) {
+    toggleAutoModelDisabled(state, model, true);
+  }
+  await persistSetup();
+  pushNotice(screen, {
+    kind: "note",
+    message: `Disabled ${chosen.length} non-working model(s) in free/auto.`,
+    title: "Update",
+  });
+  return "done";
+}
+
+async function selectStrategyFlow(
+  title: string,
+  currentStrategy: RoutingStrategy,
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+  onChange: (strategy: RoutingStrategy) => Promise<void>,
+): Promise<"done" | "cancel"> {
+  renderMenuScreen(prompts, screen);
+  const strategies = listRoutingStrategies();
+  const choice = await promptSelectOrCancel<string>(prompts, {
+    message: `Select routing strategy for ${title}`,
+    backValue: "__back__",
+    options: [
+      ...strategies.map((info) => ({
+        value: info.id,
+        label: info.id === currentStrategy ? `${info.id} (current)` : info.id,
+        hint: info.description,
+      })),
+      { value: "__back__", label: "Back" },
+    ],
+  });
+  if (choice === CANCEL_SENTINEL) return "cancel";
+  if (choice !== "__back__") {
+    const selected = choice as RoutingStrategy;
+    if (selected !== currentStrategy) {
+      await onChange(selected);
+    }
+  }
+  return "done";
+}
+
+async function editAutoRouteFlow(
+  state: SetupState,
+  models: ModelRow[],
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+  orderPicker: OrderPickerFn,
+  persistSetup: PersistSetupFn,
+): Promise<"back" | "cancel"> {
   while (true) {
-    const defaultModel = state.config.default_model;
-    const chain = state.config.chain;
     renderMenuScreen(prompts, screen);
     const enabled = activeEnabledModels(state, models);
-    const activeSet = new Set(canonicalModels(models));
-    const slotCount = Math.max(2, chain.length);
+    const ordered = activeAutoModels(state, models);
+    const excludedCount = state.config.auto_disabled.length;
 
-    const summaryLines = [
-      `1. Default: ${defaultModel ?? "(unset)"}${defaultModel && !activeSet.has(defaultModel) ? " (not in active cache)" : ""}`,
-      ...Array.from({ length: slotCount }, (_, idx) => {
-        const entry = chain[idx];
-        const stale = entry && !activeSet.has(entry) ? " (not in active cache)" : "";
-        return `${idx + 2}. ${ordinal(idx + 2)} option: ${entry ?? "(unset)"}${stale}`;
-      }),
-    ];
-    prompts.note(summaryLines.join("\n"), "Fallback order (also used by free/auto)");
+    const previewLines = ordered.slice(0, 15).map((entry, idx) => `${idx + 1}. ${entry}`);
+    if (ordered.length > 15) {
+      previewLines.push(`... and ${ordered.length - 15} more`);
+    }
+    if (excludedCount > 0) {
+      previewLines.push(`(${excludedCount} disabled in free/auto)`);
+    }
+    if (previewLines.length > 0) {
+      prompts.note(previewLines.join("\n"), `free/auto (strategy: ${state.config.auto_strategy})`);
+    } else {
+      prompts.note(
+        "No active models available for free/auto. Re-enable models or sync a configured provider.",
+        `free/auto (strategy: ${state.config.auto_strategy})`,
+      );
+    }
 
-    const options: SelectOption<string>[] = [
-      {
-        value: "default",
-        label: `Default: ${defaultModel ?? "(unset)"}`,
-        hint: "1st model tried (free/default)",
-      },
-      ...Array.from({ length: slotCount }, (_, idx) => {
-        const entry = chain[idx];
-        return {
-          value: `slot:${idx}`,
-          label: `${ordinal(idx + 2)} option: ${entry ?? "(unset)"}`,
-          hint: `fallback #${idx + 1}`,
-        };
-      }),
-      {
-        value: "add",
-        label: "Add more",
-        hint:
-          enabled.length > 0
-            ? `append ${ordinal(chain.length + 2)} option`
-            : "no active models cached",
-      },
-      ...(chain.length > 1
-        ? [{ value: "move_up", label: "Move option up", hint: "reorder fallback priority" }]
-        : []),
-      ...(chain.length > 0 ? [{ value: "remove", label: "Remove option" }] : []),
-      ...(chain.length > 0 ? [{ value: "clear", label: "Clear fallback options" }] : []),
-      { value: "back", label: "Done" },
-    ];
-
-    const action = await promptSelectOrCancel<string>(prompts, {
-      message: "Fallback order",
-      options,
+    const choice = await promptSelectOrCancel<string>(prompts, {
+      message: "free/auto",
       backValue: "back",
+      options: [
+        {
+          value: "disable",
+          label: "Disable / enable models",
+          hint: excludedCount > 0 ? `${excludedCount} disabled` : `all ${enabled.length} enabled`,
+        },
+        {
+          value: "priority",
+          label: "Priority order",
+          hint:
+            state.config.chain.length > 0
+              ? `${state.config.chain.length} prioritized`
+              : "default order",
+        },
+        {
+          value: "strategy",
+          label: "Strategy",
+          hint: state.config.auto_strategy,
+        },
+        {
+          value: "update",
+          label: "Update",
+          hint: "test all models and disable non-working ones",
+        },
+        { value: "back", label: "Back" },
+      ],
     });
-    if (action === CANCEL_SENTINEL) return false;
-    if (action === "back") return true;
+    if (choice === CANCEL_SENTINEL) return "cancel";
+    if (choice === "back") return "back";
 
-    if (action === "clear") {
-      setAutoChain(state, []);
+    if (choice === "disable") {
+      const candidateSet = new Set([...enabled, ...state.config.auto_disabled]);
+      const candidates = Array.from(candidateSet).sort((a, b) => a.localeCompare(b));
+      if (candidates.length === 0) {
+        pushNotice(screen, {
+          kind: "note",
+          message: "No active models available to configure.",
+          title: "free/auto",
+        });
+        continue;
+      }
+      renderMenuScreen(prompts, screen);
+      const chosen = await prompts.multiselect<string>({
+        message: "Select models to disable in free/auto (space to toggle)",
+        options: candidates.map((canonical) => ({
+          value: canonical,
+          label: canonical,
+          hint: enabled.includes(canonical) ? undefined : "not in active cache",
+        })),
+        initialValues: [...state.config.auto_disabled],
+        required: false,
+      });
+      if (prompts.isCancel(chosen) || !Array.isArray(chosen)) return "cancel";
+
+      const nextDisabled = new Set(chosen);
+      for (const canonical of candidates) {
+        toggleAutoModelDisabled(state, canonical, nextDisabled.has(canonical));
+      }
       await persistSetup();
       continue;
     }
 
-    if (action === "default") {
-      const picked = await pickFallbackModel(
-        "Select default model (free/default)",
-        enabled,
-        prompts,
-        screen,
-        {
-          current: defaultModel,
-          allowClear: true,
-          clearLabel: "Clear default model",
-        },
-      );
-      if (picked.action === "cancel") return false;
-      if (picked.action === "clear") {
-        setDefaultModel(state, undefined);
-        await persistSetup();
-      } else if (picked.action === "pick") {
-        setDefaultModel(state, picked.value);
-        await persistSetup();
-      }
+    if (choice === "priority") {
+      const outcome = await editAutoPriorityFlow(state, models, screen, orderPicker, persistSetup);
+      if (outcome === "cancel") return "cancel";
       continue;
     }
 
-    if (action === "add") {
-      const remaining = enabled.filter((item) => !chain.includes(item));
-      if (remaining.length === 0) {
-        pushNotice(screen, {
-          kind: "note",
-          message: "No additional active enabled models available to add.",
-          title: "Fallback order",
-        });
-        continue;
-      }
-      const picked = await pickFallbackModel(
-        `Select ${ordinal(chain.length + 2)} fallback option`,
-        remaining,
+    if (choice === "strategy") {
+      const outcome = await selectStrategyFlow(
+        "free/auto",
+        state.config.auto_strategy,
         prompts,
         screen,
-      );
-      if (picked.action === "cancel") return false;
-      if (picked.action === "pick") {
-        setAutoChain(state, [...chain, picked.value]);
-        await persistSetup();
-      }
-      continue;
-    }
-
-    if (action.startsWith("slot:")) {
-      const idx = Number(action.slice("slot:".length));
-      const existing = chain[idx];
-      const candidates = enabled.filter((item) => item === existing || !chain.includes(item));
-      const picked = await pickFallbackModel(
-        `Select ${ordinal(idx + 2)} fallback option`,
-        candidates,
-        prompts,
-        screen,
-        {
-          current: existing,
-          allowClear: existing !== undefined,
-          clearLabel: "Remove this option",
-        },
-      );
-      if (picked.action === "cancel") return false;
-      if (picked.action === "clear" && existing !== undefined) {
-        const next = [...chain];
-        next.splice(idx, 1);
-        setAutoChain(state, next);
-        await persistSetup();
-      } else if (picked.action === "pick") {
-        const next = [...chain];
-        if (idx < next.length) {
-          next[idx] = picked.value;
-        } else {
-          next.push(picked.value);
-        }
-        setAutoChain(state, next);
-        await persistSetup();
-      }
-      continue;
-    }
-
-    if (action === "move_up") {
-      renderMenuScreen(prompts, screen);
-      const chosen = await promptSelectOrCancel<string>(prompts, {
-        message: "Select fallback option to move up",
-        backValue: "__back__",
-        options: [
-          ...chain.slice(1).map((entry, idx) => ({
-            value: String(idx + 1),
-            label: `${ordinal(idx + 3)} option: ${entry}`,
-          })),
-          { value: "__back__", label: "Back" },
-        ],
-      });
-      if (chosen === CANCEL_SENTINEL) return false;
-      if (chosen !== "__back__") {
-        const idx = Number(chosen);
-        const next = [...chain];
-        const prev = next[idx - 1];
-        const cur = next[idx];
-        if (prev !== undefined && cur !== undefined) {
-          next[idx - 1] = cur;
-          next[idx] = prev;
-          setAutoChain(state, next);
+        async (strategy) => {
+          setAutoStrategy(state, strategy);
           await persistSetup();
-        }
-      }
+        },
+      );
+      if (outcome === "cancel") return "cancel";
       continue;
     }
 
-    if (action === "remove") {
-      renderMenuScreen(prompts, screen);
-      const chosen = await promptSelectOrCancel<string>(prompts, {
-        message: "Select fallback option to remove",
-        backValue: "__back__",
-        options: [
-          ...chain.map((entry, idx) => ({
-            value: String(idx),
-            label: `${ordinal(idx + 2)} option: ${entry}`,
-          })),
-          { value: "__back__", label: "Back" },
-        ],
-      });
-      if (chosen === CANCEL_SENTINEL) return false;
-      if (chosen !== "__back__") {
-        const next = [...chain];
-        next.splice(Number(chosen), 1);
-        setAutoChain(state, next);
-        await persistSetup();
-      }
+    if (choice === "update") {
+      const outcome = await updateAutoRouteModelsFlow(state, models, prompts, screen, persistSetup);
+      if (outcome === "cancel") return "cancel";
     }
   }
 }
 
-async function configureRoutingAndFallbackFlow(
+async function editRouteFlow(
+  title: string,
+  initialList: string[],
   state: SetupState,
   models: ModelRow[],
   prompts: SetupPrompts,
   screen: SetupScreen,
+  orderPicker: OrderPickerFn,
+  options: {
+    allowDelete?: boolean;
+    strategy?: RoutingStrategy;
+    onChange: (list: string[]) => Promise<void>;
+    onStrategyChange?: (strategy: RoutingStrategy) => Promise<void>;
+    onDelete?: () => Promise<void>;
+  },
+): Promise<"back" | "deleted" | "cancel"> {
+  let list = [...initialList];
+  let strategy = options.strategy ?? "priority";
+
+  while (true) {
+    renderMenuScreen(prompts, screen);
+    const activeSet = new Set(canonicalModels(models));
+    if (list.length > 0) {
+      prompts.note(
+        list
+          .map((entry, idx) => {
+            const stale = activeSet.has(entry) ? "" : " (not in active cache)";
+            return `${idx + 1}. ${entry}${stale}`;
+          })
+          .join("\n"),
+        `${title} (strategy: ${strategy})`,
+      );
+    }
+
+    const choice = await promptSelectOrCancel<string>(prompts, {
+      message: title,
+      backValue: "back",
+      options: [
+        {
+          value: "list",
+          label: "Model list",
+          hint:
+            list.length > 0 ? `${list.length} model(s), add/reorder/remove` : "empty, add models",
+        },
+        ...(options.onStrategyChange
+          ? [{ value: "strategy", label: "Strategy", hint: strategy }]
+          : []),
+        {
+          value: "update",
+          label: "Update",
+          hint: "test all models and remove non-working ones",
+        },
+        ...(options.allowDelete ? [{ value: "delete", label: "Delete this route" }] : []),
+        { value: "back", label: "Back" },
+      ],
+    });
+    if (choice === CANCEL_SENTINEL) return "cancel";
+    if (choice === "back") return "back";
+
+    if (choice === "delete") {
+      await options.onDelete?.();
+      return "deleted";
+    }
+
+    if (choice === "list") {
+      const result = await editCandidateListFlow(
+        title,
+        list,
+        state,
+        models,
+        prompts,
+        screen,
+        false,
+        orderPicker,
+        async (next) => {
+          list = [...next];
+          await options.onChange(list);
+        },
+      );
+      if (result.action === "cancel") return "cancel";
+      if (result.action === "save") {
+        list = [...result.list];
+        await options.onChange(list);
+      }
+      continue;
+    }
+
+    if (choice === "strategy" && options.onStrategyChange) {
+      const onStrategyChange = options.onStrategyChange;
+      const outcome = await selectStrategyFlow(title, strategy, prompts, screen, async (next) => {
+        strategy = next;
+        await onStrategyChange(next);
+      });
+      if (outcome === "cancel") return "cancel";
+      continue;
+    }
+
+    if (choice === "update") {
+      const outcome = await updateRouteModelsFlow(list, state, prompts, screen, async (next) => {
+        list = [...next];
+        await options.onChange(list);
+      });
+      if (outcome === "cancel") return "cancel";
+    }
+  }
+}
+
+async function customRoutesFlow(
+  state: SetupState,
+  models: ModelRow[],
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+  orderPicker: OrderPickerFn,
   persistSetup: PersistSetupFn,
 ): Promise<boolean> {
   while (true) {
     renderMenuScreen(prompts, screen);
-    const orderSummary = [
-      `default: ${state.config.default_model ?? "unset"}`,
-      ...state.config.chain.map((entry, idx) => `${ordinal(idx + 2)}: ${entry}`),
-    ].join(" -> ");
     const routeNames = Object.keys(state.config.routes).sort((a, b) => a.localeCompare(b));
 
-    const options: SelectOption<string>[] = [
-      {
-        value: "toggle_fallback",
-        label: state.config.fallback ? "Disable fallback" : "Enable fallback",
-        hint: state.config.fallback
-          ? "currently enabled (explicit models fall back to chain)"
-          : "currently disabled (explicit models do not fall back)",
-      },
-      {
-        value: "fallback_order",
-        label: "Fallback order (default / 2nd / 3rd / add more)",
-        hint: orderSummary,
-      },
-      {
-        value: "create_route",
-        label: "Create custom route (freerouter/<name>)",
-        hint: "e.g. freerouter/gpt6, freerouter/coding",
-      },
-      ...routeNames.map((name) => ({
-        value: `route:${name}`,
-        label: `Custom route: freerouter/${name}`,
-        hint: state.config.routes[name]?.join(" -> ") || "empty",
-      })),
-      { value: "back", label: "Back" },
-    ];
-
     const choice = await promptSelectOrCancel<string>(prompts, {
-      message: "Configure routing & fallback",
-      options,
+      message: "Custom routes",
       backValue: "back",
+      options: [
+        {
+          value: "create",
+          label: "Create custom route",
+          hint: "exposed as freerouter/<name>",
+        },
+        ...routeNames.map((name) => {
+          const strategy = state.config.route_strategies[name] ?? "priority";
+          const modelsHint = routeHint(state.config.routes[name] ?? []);
+          return {
+            value: `route:${name}`,
+            label: `freerouter/${name}`,
+            hint: strategy === "priority" ? modelsHint : `${strategy} · ${modelsHint}`,
+          };
+        }),
+        { value: "back", label: "Back" },
+      ],
     });
     if (choice === CANCEL_SENTINEL) return false;
     if (choice === "back") return true;
 
-    if (choice === "toggle_fallback") {
-      toggleFallback(state);
-      await persistSetup();
-      continue;
-    }
-
-    if (choice === "fallback_order") {
-      const ok = await editFallbackOrderFlow(state, models, prompts, screen, persistSetup);
-      if (!ok) return false;
-      continue;
-    }
-
-    if (choice === "create_route") {
+    if (choice === "create") {
       renderMenuScreen(prompts, screen);
       const nameRaw = await promptTextOrCancel(prompts, {
         message: "Route alias name (used as freerouter/<name>)",
@@ -1315,55 +1494,223 @@ async function configureRoutingAndFallbackFlow(
       });
       if (nameRaw === CANCEL_SENTINEL) continue;
       const routeName = nameRaw.trim();
-      const result = await editCandidateListFlow(
+      setNamedRoute(state, routeName, []);
+      await persistSetup();
+      const result = await editRouteFlow(
         `freerouter/${routeName}`,
         [],
         state,
         models,
         prompts,
         screen,
-        false,
-        async (nextList) => {
-          setNamedRoute(state, routeName, nextList);
-          await persistSetup();
+        orderPicker,
+        {
+          allowDelete: true,
+          strategy: state.config.route_strategies[routeName] ?? "priority",
+          onChange: async (next) => {
+            setNamedRoute(state, routeName, next);
+            await persistSetup();
+          },
+          onStrategyChange: async (strategy) => {
+            setNamedRouteStrategy(state, routeName, strategy);
+            await persistSetup();
+          },
+          onDelete: async () => {
+            deleteNamedRoute(state, routeName);
+            await persistSetup();
+          },
         },
       );
-      if (result.action === "cancel") return false;
-      if (result.action === "save") {
-        setNamedRoute(state, routeName, result.list);
-        if (hasUnsavedChanges(state)) {
-          await persistSetup();
-        }
-      }
+      if (result === "cancel") return false;
       continue;
     }
 
     if (choice.startsWith("route:")) {
       const routeName = choice.slice("route:".length);
-      const current = state.config.routes[routeName] ?? [];
-      const result = await editCandidateListFlow(
+      const result = await editRouteFlow(
         `freerouter/${routeName}`,
-        current,
+        state.config.routes[routeName] ?? [],
         state,
         models,
         prompts,
         screen,
-        true,
-        async (nextList) => {
-          setNamedRoute(state, routeName, nextList);
-          await persistSetup();
+        orderPicker,
+        {
+          allowDelete: true,
+          strategy: state.config.route_strategies[routeName] ?? "priority",
+          onChange: async (next) => {
+            setNamedRoute(state, routeName, next);
+            await persistSetup();
+          },
+          onStrategyChange: async (strategy) => {
+            setNamedRouteStrategy(state, routeName, strategy);
+            await persistSetup();
+          },
+          onDelete: async () => {
+            deleteNamedRoute(state, routeName);
+            await persistSetup();
+          },
         },
       );
-      if (result.action === "cancel") return false;
-      if (result.action === "delete") {
-        deleteNamedRoute(state, routeName);
-        await persistSetup();
-      } else if (result.action === "save") {
-        setNamedRoute(state, routeName, result.list);
-        if (hasUnsavedChanges(state)) {
-          await persistSetup();
-        }
+      if (result === "cancel") return false;
+    }
+  }
+}
+
+async function importExportRoutesFlow(
+  state: SetupState,
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+  persistSetup: PersistSetupFn,
+): Promise<boolean> {
+  while (true) {
+    renderMenuScreen(prompts, screen);
+    const choice = await promptSelectOrCancel<string>(prompts, {
+      message: "Import / export routes",
+      backValue: "back",
+      options: [
+        {
+          value: "export",
+          label: "Export routes",
+          hint: `JSON -> ${defaultRoutesPath()}`,
+        },
+        {
+          value: "import",
+          label: "Import routes",
+          hint: "JSON, merged by route name",
+        },
+        { value: "back", label: "Back" },
+      ],
+    });
+    if (choice === CANCEL_SENTINEL) return false;
+    if (choice === "back") return true;
+
+    if (choice === "export") {
+      renderMenuScreen(prompts, screen);
+      const pathRaw = await promptTextOrCancel(prompts, {
+        message: "Export routes to file",
+        defaultValue: defaultRoutesPath(),
+        placeholder: defaultRoutesPath(),
+        validate: (value) => (value.trim().length > 0 ? undefined : "Path is required."),
+      });
+      if (pathRaw === CANCEL_SENTINEL) continue;
+      const path = resolveUserPath(pathRaw.trim() || defaultRoutesPath());
+      try {
+        await writeRoutesFile(path, routesSnapshot(state.config));
+        pushNotice(screen, {
+          kind: "note",
+          message: `Exported ${state.config.chain.length} auto model(s) and ${Object.keys(state.config.routes).length} custom route(s) to ${path}.`,
+          title: "Export",
+        });
+      } catch (error) {
+        pushNotice(screen, {
+          kind: "warn",
+          message: `Export failed: ${errorMessage(error)}`,
+          title: "Export",
+        });
       }
+      continue;
+    }
+
+    if (choice === "import") {
+      renderMenuScreen(prompts, screen);
+      const pathRaw = await promptTextOrCancel(prompts, {
+        message: "Import routes from file",
+        defaultValue: defaultRoutesPath(),
+        placeholder: defaultRoutesPath(),
+        validate: (value) => (value.trim().length > 0 ? undefined : "Path is required."),
+      });
+      if (pathRaw === CANCEL_SENTINEL) continue;
+      const path = resolveUserPath(pathRaw.trim() || defaultRoutesPath());
+      try {
+        const incoming = await readRoutesFile(path);
+        const merged = mergeRoutes(state.config, incoming);
+        setAutoChain(state, merged.auto);
+        state.config.auto_disabled = [...merged.auto_disabled];
+        setAutoStrategy(state, merged.auto_strategy);
+        state.config.routes = merged.routes;
+        state.config.route_strategies = merged.route_strategies;
+        await persistSetup();
+        pushNotice(screen, {
+          kind: "note",
+          message: `Imported ${merged.auto.length} prioritized auto model(s), ${merged.auto_disabled.length} disabled auto model(s), and ${Object.keys(merged.routes).length} custom route(s) from ${path}.`,
+          title: "Import",
+        });
+      } catch (error) {
+        pushNotice(screen, {
+          kind: "warn",
+          message: `Import failed: ${errorMessage(error)}`,
+          title: "Import",
+        });
+      }
+    }
+  }
+}
+
+async function configureRoutingFlow(
+  state: SetupState,
+  models: ModelRow[],
+  prompts: SetupPrompts,
+  screen: SetupScreen,
+  orderPicker: OrderPickerFn,
+  persistSetup: PersistSetupFn,
+): Promise<boolean> {
+  while (true) {
+    renderMenuScreen(prompts, screen);
+    const routeCount = Object.keys(state.config.routes).length;
+    const autoCount = activeAutoModels(state, models).length;
+    const autoExcluded = state.config.auto_disabled.length;
+
+    const choice = await promptSelectOrCancel<string>(prompts, {
+      message: "Configure routing",
+      backValue: "back",
+      options: [
+        {
+          value: "auto",
+          label: "free/auto",
+          hint:
+            autoExcluded > 0
+              ? `${state.config.auto_strategy}, ${autoCount} active, ${autoExcluded} disabled`
+              : `${state.config.auto_strategy}, ${autoCount} active`,
+        },
+        {
+          value: "custom",
+          label: "Custom routes",
+          hint: `${routeCount} route(s)`,
+        },
+        {
+          value: "import_export",
+          label: "Import / export routes",
+          hint: "JSON file",
+        },
+        { value: "back", label: "Back" },
+      ],
+    });
+    if (choice === CANCEL_SENTINEL) return false;
+    if (choice === "back") return true;
+
+    if (choice === "auto") {
+      const result = await editAutoRouteFlow(
+        state,
+        models,
+        prompts,
+        screen,
+        orderPicker,
+        persistSetup,
+      );
+      if (result === "cancel") return false;
+      continue;
+    }
+
+    if (choice === "custom") {
+      const ok = await customRoutesFlow(state, models, prompts, screen, orderPicker, persistSetup);
+      if (!ok) return false;
+      continue;
+    }
+
+    if (choice === "import_export") {
+      const ok = await importExportRoutesFlow(state, prompts, screen, persistSetup);
+      if (!ok) return false;
     }
   }
 }
@@ -1376,6 +1723,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
 
   const prompts = options.prompts ?? createClackPrompts();
   const modelPicker = options.modelPicker ?? runModelPicker;
+  const orderPicker = options.orderPicker ?? runOrderPicker;
   const fetchModelsFn: FetchModelsFn =
     options.fetchModelsFn ?? ((fetchOpts) => fetchProviderModels(fetchOpts));
   await warnLegacyKeyFile();
@@ -1461,7 +1809,6 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
       (provider) => !state.config.disabled_providers.includes(provider.id),
     ).length;
     const enabledModelCount = activeEnabledModels(state, availableModels).length;
-    const routeCount = Object.keys(state.config.routes).length;
 
     const choice = await prompts.select<
       "providers" | "models" | "routing" | "compression" | "exit"
@@ -1480,8 +1827,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
         },
         {
           value: "routing",
-          label: "Configure routing & fallback",
-          hint: `fallback: ${state.config.fallback ? "enabled" : "disabled"} | order: ${state.config.chain.length} | routes: ${routeCount}`,
+          label: "Configure routing",
         },
         {
           value: "compression",
@@ -1491,7 +1837,6 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
         {
           value: "exit",
           label: "Exit",
-          hint: "changes apply in real time",
         },
       ],
     });
@@ -1527,11 +1872,12 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     }
 
     if (choice === "routing") {
-      const ok = await configureRoutingAndFallbackFlow(
+      const ok = await configureRoutingFlow(
         state,
         availableModels,
         prompts,
         screen,
+        orderPicker,
         persistSetup,
       );
       if (!ok) {
