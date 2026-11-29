@@ -83,14 +83,28 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
       continue;
     }
 
-    const apiKey = options.providerKeys.get(provider.id);
+    const apiKey =
+      options.providerKeys.get(provider.id) ?? (provider.auth.type === "none" ? "" : undefined);
     if (
       invalidProviders.has(provider.id) ||
       (apiKey !== undefined && options.invalidProviderKeys?.get(provider.id) === apiKey)
     ) {
+      tried.push({
+        model: canonical,
+        error: "provider key previously rejected; update the key and restart the gateway",
+      });
+      if (!allowFallback) {
+        return {
+          ok: false,
+          status: 424,
+          code: "provider_key_invalid",
+          message: `The key for provider "${provider.id}" was rejected. Update it and restart the gateway.`,
+          tried,
+        };
+      }
       continue;
     }
-    if (!apiKey) {
+    if (apiKey === undefined) {
       tried.push({ model: canonical, error: "provider key missing" });
       if (!allowFallback) {
         return {

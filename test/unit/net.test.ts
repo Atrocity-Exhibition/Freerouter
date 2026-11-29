@@ -12,6 +12,7 @@ describe("net helpers", () => {
 
   it("brackets IPv6 hosts for URLs", () => {
     expect(hostForUrl("::1")).toBe("[::1]");
+    expect(hostForUrl("[::1]")).toBe("[::1]");
     expect(hostForUrl("127.0.0.1")).toBe("127.0.0.1");
   });
 

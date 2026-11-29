@@ -17,5 +17,6 @@ export function probeHost(bind: string): string {
 }
 
 export function hostForUrl(host: string): string {
+  if (host.startsWith("[") && host.endsWith("]")) return host;
   return host.includes(":") ? `[${host}]` : host;
 }

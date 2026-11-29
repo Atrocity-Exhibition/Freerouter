@@ -1,5 +1,5 @@
 import type { Config, RoutingStrategy } from "../config/schema";
-import { maskKey, type StagedKeyChange, type StoredKey } from "../keys/store";
+import { maskKey, readStoredKeys, type StagedKeyChange, type StoredKey } from "../keys/store";
 import type { Provider } from "../registry/schema";
 import type { ModelRow } from "../store/models";
 import type { NormalizedModel } from "../sync/normalize";
@@ -118,8 +118,12 @@ export function effectiveProviders(state: SetupState): Provider[] {
  * Fold committed staged changes into the base snapshot so subsequent real-time
  * edits in the same setup session start from a clean diff.
  */
-export function reconcileCommittedState(state: SetupState, baseModels: ModelRow[]): ModelRow[] {
+export async function reconcileCommittedState(
+  state: SetupState,
+  baseModels: ModelRow[],
+): Promise<ModelRow[]> {
   const nextModels = mergeEffectiveModels(baseModels, state);
+  const storedAfterCommit = await readStoredKeys([...state.stagedKeys.keys()]);
   state.baseProviders = effectiveProviders(state);
   for (const id of state.deletedProviders) {
     state.userProviderIds.delete(id);
@@ -131,10 +135,13 @@ export function reconcileCommittedState(state: SetupState, baseModels: ModelRow[
     if (change.action === "delete") {
       state.storedKeys.delete(id);
     } else {
-      state.storedKeys.set(id, {
-        key: change.key,
-        source: state.storedKeys.get(id)?.source ?? "file",
-      });
+      state.storedKeys.set(
+        id,
+        storedAfterCommit.get(id) ?? {
+          key: change.key,
+          source: state.storedKeys.get(id)?.source ?? "file",
+        },
+      );
     }
   }
   state.stagedProviders.clear();

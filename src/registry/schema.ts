@@ -3,6 +3,7 @@ import { z } from "zod";
 export const authSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("bearer") }),
   z.object({ type: z.literal("header"), header: z.string().min(1) }),
+  z.object({ type: z.literal("none") }),
 ]);
 
 export const freeRuleSchema = z.discriminatedUnion("type", [

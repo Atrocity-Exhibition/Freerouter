@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Config } from "../../src/config/schema";
@@ -10,6 +13,7 @@ import { type MockServer, startMockServer } from "../mock-upstream";
 
 let db: DatabaseSync;
 let server: MockServer | undefined;
+let testHome: string;
 
 const config: Config = {
   port: 8787,
@@ -41,7 +45,9 @@ const AUTH = { authorization: "Bearer fr_test_token" };
 
 const PROVIDER_KEYS = new Map([["mock", "provider-secret"]]);
 
-beforeEach(() => {
+beforeEach(async () => {
+  testHome = await mkdtemp(join(tmpdir(), "freerouter-gateway-"));
+  process.env.FREEROUTER_HOME = testHome;
   db = openDatabase(":memory:");
   upsertModels(
     db,
@@ -59,6 +65,8 @@ afterEach(async () => {
   db.close();
   await server?.close();
   server = undefined;
+  delete process.env.FREEROUTER_HOME;
+  await rm(testHome, { recursive: true, force: true });
 });
 
 function providerFor(baseUrl: string): Provider {
@@ -155,6 +163,42 @@ describe("gateway", () => {
     const upstream = server.requests[0];
     expect(upstream?.headers.authorization).toBe("Bearer provider-secret");
     expect(JSON.parse(upstream?.body ?? "{}").model).toBe("chat:free");
+  });
+
+  it("normalizes provider header overrides and supports keyless providers", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "hello" } }] }));
+    });
+    const keylessProvider: Provider = {
+      ...providerFor(server.url),
+      auth: { type: "none" },
+      key_env: undefined,
+      extra_headers: { "X-Client-Tag": "provider-value" },
+    };
+    const app = createGatewayApp({
+      config,
+      providers: [keylessProvider],
+      db,
+      providerKeys: new Map(),
+    });
+
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        ...AUTH,
+        "content-type": "application/json",
+        "x-client-tag": "client-value",
+      },
+      body: JSON.stringify({
+        model: "mock/chat:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(server.requests[0]?.headers["x-client-tag"]).toBe("provider-value");
+    expect(server.requests[0]?.headers.authorization).toBeUndefined();
   });
 
   it("preserves slashes in the provider model id", async () => {
@@ -327,6 +371,33 @@ describe("gateway", () => {
     expect(response.status).toBe(424);
     const body = (await response.json()) as { error: { code: string } };
     expect(body.error.code).toBe("provider_key_missing");
+  });
+
+  it("reports a previously invalid provider key instead of silently skipping the candidate", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "bad key" } }));
+    });
+    const app = appFor(server.url);
+    const request = () =>
+      app.request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { ...AUTH, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "mock/chat:free",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+
+    expect((await request()).status).toBe(401);
+    const repeated = await request();
+    expect(repeated.status).toBe(424);
+    await expect(repeated.json()).resolves.toMatchObject({
+      freerouter: {
+        code: "provider_key_invalid",
+        tried: [{ model: "mock/chat:free", error: expect.stringContaining("rejected") }],
+      },
+    });
   });
 
   it("passes upstream errors through with their status", async () => {

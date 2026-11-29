@@ -123,7 +123,9 @@ function buildUpstreamHeaders(options: {
     }
   }
 
-  Object.assign(headers, provider.extra_headers ?? {});
+  for (const [name, value] of Object.entries(provider.extra_headers ?? {})) {
+    headers[name.toLowerCase()] = value;
+  }
   headers["content-type"] = "application/json";
   headers.accept = stream ? "text/event-stream" : "application/json";
   applyProviderAuth(headers, provider, apiKey);

@@ -151,7 +151,7 @@ export function orderCandidates(options: OrderCandidatesOptions): ResolvedModel[
     case "lkgp":
       return orderByLkgp(candidates, usage, runtime?.lastGood.get(routeKey));
     case "p2c":
-      return orderByP2c(candidates, usage, now, rng);
+      return orderByP2c(candidates, usage, rng);
     case "round-robin":
       return orderByRoundRobin(candidates, runtime?.roundRobin.get(routeKey));
     case "random":
@@ -304,11 +304,17 @@ function scoreP2cCandidate(metrics: ModelUsageMetrics | undefined): number {
 function orderByP2c(
   candidates: ResolvedModel[],
   usage: Map<string, ModelUsageMetrics>,
-  now: Date,
   rng: () => number,
 ): ResolvedModel[] {
   if (candidates.length <= 2) {
-    return orderByScore(candidates, usage, now);
+    return candidates
+      .map((candidate, index) => ({
+        candidate,
+        index,
+        score: scoreP2cCandidate(usage.get(candidate.canonical)),
+      }))
+      .sort((a, b) => b.score - a.score || a.index - b.index)
+      .map((entry) => entry.candidate);
   }
   const firstIdx = Math.floor(clampUnit(rng()) * candidates.length);
   let secondIdx = Math.floor(clampUnit(rng()) * (candidates.length - 1));

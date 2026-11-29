@@ -276,6 +276,44 @@ describe("freerouter setup command", () => {
     expect(providers.some((provider) => provider.id === "myprov")).toBe(true);
   });
 
+  it("clears the saved auto chain when the model picker clears its primary model", async () => {
+    await writeConfig({
+      ...createDefaultConfig(),
+      chain: ["alpha/fast:free", "alpha/backup:free"],
+    });
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "none" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "alpha",
+      [
+        { id: "fast:free", contextLength: 8192, supportsTools: true },
+        { id: "backup:free", contextLength: 8192, supportsTools: true },
+      ],
+      "2026-11-29T00:00:00Z",
+    );
+    db.close();
+
+    const { prompts } = createScriptedPrompts(["models", "exit"]);
+    const picker = createScriptedModelPicker({
+      cancelled: false,
+      disabled: [],
+      primaryModel: undefined,
+    });
+
+    await runSetupSession({ isTty: true, prompts, modelPicker: picker.modelPicker });
+
+    expect((await loadConfig()).chain).toEqual([]);
+  });
+
   it("deletes user provider override and stored key on confirmation and warns on active key_env", async () => {
     const initial = createDefaultConfig();
     await writeConfig(initial);

@@ -310,6 +310,38 @@ describe("routing strategies", () => {
     expect(ordered[0]?.canonical).toBe("alpha/large:free");
   });
 
+  it("uses p2c-specific scoring when the route has only two targets", () => {
+    const twoCandidates = [
+      makeCandidate(providerA, "slow:free", 131_072, true),
+      makeCandidate(providerB, "fast:free", null, false),
+    ];
+    recordUsage(db, {
+      provider: "alpha",
+      modelId: "slow:free",
+      status: 200,
+      latencyMs: 100_000,
+      ts: "2026-11-29T10:00:00.000Z",
+    });
+    for (let i = 0; i < 10; i += 1) {
+      recordUsage(db, {
+        provider: "beta",
+        modelId: "fast:free",
+        status: i === 0 ? 500 : 200,
+        latencyMs: 1,
+        ts: `2026-11-29T10:0${i}:00.000Z`,
+      });
+    }
+
+    const ordered = orderCandidates({
+      strategy: "p2c",
+      routeKey: "free/auto",
+      candidates: twoCandidates,
+      db,
+      now: new Date("2026-11-29T10:10:00.000Z"),
+    });
+    expect(ordered[0]?.canonical).toBe("beta/fast:free");
+  });
+
   it("auto scores candidates using live reliability, latency, context, and recent success", () => {
     recordUsage(db, { provider: "alpha", modelId: "small:free", status: 503, latencyMs: 3_000 });
     recordUsage(db, { provider: "alpha", modelId: "small:free", status: 503, latencyMs: 3_000 });

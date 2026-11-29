@@ -200,9 +200,10 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
   input.setRawMode?.(true);
   input.resume();
 
-  return new Promise<ModelPickerResult>((resolve) => {
+  return new Promise<ModelPickerResult>((resolve, reject) => {
     let finished = false;
     let pendingSave: Promise<void> = Promise.resolve();
+    let saveError: unknown;
 
     const notifyChange = () => {
       if (!options.onChange) return;
@@ -210,10 +211,17 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         disabled: [...state.disabled].sort(),
         primaryModel: state.primaryModel,
       };
-      pendingSave = pendingSave.then(
-        () => Promise.resolve(options.onChange?.(snapshot)),
-        () => Promise.resolve(options.onChange?.(snapshot)),
-      );
+      pendingSave = pendingSave
+        .then(
+          () => Promise.resolve(options.onChange?.(snapshot)),
+          () => Promise.resolve(options.onChange?.(snapshot)),
+        )
+        .then(
+          () => {},
+          (error: unknown) => {
+            saveError ??= error;
+          },
+        );
     };
 
     const finish = (cancelled: boolean) => {
@@ -223,13 +231,17 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
       input.setRawMode?.(false);
       input.pause();
       output.write("\x1b[?25h\n");
-      void pendingSave.finally(() => {
+      void pendingSave.then(() => {
+        if (saveError !== undefined) {
+          reject(saveError);
+          return;
+        }
         resolve({
           cancelled,
           disabled: [...state.disabled].sort(),
           primaryModel: state.primaryModel,
         });
-      });
+      }, reject);
     };
 
     const toggleDisabled = () => {

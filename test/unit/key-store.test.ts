@@ -1,10 +1,11 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   applyStagedKeyChanges,
   deleteStoredKey,
+  hasConfiguredKeys,
   maskKey,
   prepareKeyStorage,
   readStoredKeys,
@@ -79,6 +80,13 @@ describe("key store", () => {
   it("masks keys to their last four characters", () => {
     expect(maskKey("sk-123456")).toBe("****3456");
     expect(maskKey("abc")).toBe("****");
+  });
+
+  it("does not treat an empty keys file as a configured key", async () => {
+    await writeFile(join(home, "keys.json"), '{"version":1,"keys":{}}\n');
+    await expect(
+      hasConfiguredKeys([{ id: "unorouter", key_env: "UNOROUTER_API_KEY" }]),
+    ).resolves.toBe(false);
   });
 
   it("no-ops applyStagedKeyChanges when empty without creating keys.json", async () => {

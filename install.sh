@@ -26,7 +26,7 @@ if [[ ! "$NODE_MAJOR" =~ ^[0-9]+$ ]] || ((NODE_MAJOR < 24)); then
 	fail "Node.js 24 or newer is required (found $(node --version))."
 fi
 
-for command_name in npm curl tar; do
+for command_name in npm npx curl tar; do
 	command -v "$command_name" >/dev/null 2>&1 ||
 		fail "Required command '$command_name' was not found."
 done
@@ -41,8 +41,8 @@ tar -xzf "$TEMP_DIR/source.tar.gz" -C "$TEMP_DIR/source" --strip-components=1 ||
 printf 'Installing dependencies and building FreeRouter...\n'
 (
 	cd "$TEMP_DIR/source"
-	npm install --no-audit --no-fund
-	npm run build
+	npx --yes pnpm@9.12.0 install --frozen-lockfile
+	npx --yes pnpm@9.12.0 build
 )
 
 printf 'Packaging FreeRouter for installation...\n'

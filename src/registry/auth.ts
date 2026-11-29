@@ -6,8 +6,10 @@ export function applyProviderAuth(
   apiKey: string,
 ): void {
   if (provider.auth.type === "bearer") {
-    headers.Authorization = `Bearer ${apiKey}`;
+    headers.authorization = `Bearer ${apiKey}`;
     return;
   }
-  headers[provider.auth.header] = apiKey;
+  if (provider.auth.type === "header") {
+    headers[provider.auth.header.toLowerCase()] = apiKey;
+  }
 }

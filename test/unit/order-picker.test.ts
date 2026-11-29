@@ -150,6 +150,24 @@ describe("runOrderPicker", () => {
     expect(chunks.join("")).toContain("r reset");
   });
 
+  it("shows reset errors without leaking a rejected promise", async () => {
+    const { input, output, chunks } = createTestStreams();
+    const promise = runOrderPicker({
+      title: "free/auto priority order",
+      models: ["a/1:free", "b/2:free"],
+      input,
+      output,
+      color: false,
+      onReset: async () => {
+        throw new Error("config write failed");
+      },
+    });
+
+    void sendKeys(input, ["r", "q"]);
+    await expect(promise).resolves.toMatchObject({ cancelled: false });
+    expect(chunks.join("")).toContain("Could not reset priority order: config write failed");
+  });
+
   it("cancels cleanly on Ctrl+C and exits immediately when empty", async () => {
     const empty = await runOrderPicker({ title: "empty", models: [] });
     expect(empty).toEqual({ cancelled: false, list: [] });

@@ -758,7 +758,7 @@ export async function testSetupModels(
     }
 
     const apiKey = setupProviderKey(state, provider);
-    if (!apiKey) {
+    if (!apiKey && provider.key_env) {
       results.push({
         model: canonical,
         ok: false,
@@ -777,7 +777,7 @@ export async function testSetupModels(
           messages: [{ role: "user", content: MODEL_TEST_PROMPT }],
           stream: false,
         },
-        apiKey,
+        apiKey: apiKey ?? "",
         timeoutMs: state.config.request_timeout_ms,
       });
       const latencyMs = Date.now() - started;
@@ -842,7 +842,7 @@ async function configureModelsFlow(
     }
     if (snapshot.primaryModel !== state.config.chain[0]) {
       const rest = state.config.chain.filter((model) => model !== snapshot.primaryModel);
-      setAutoChain(state, snapshot.primaryModel ? [snapshot.primaryModel, ...rest] : rest);
+      setAutoChain(state, snapshot.primaryModel ? [snapshot.primaryModel, ...rest] : []);
     }
     if (hasUnsavedChanges(state)) {
       await persistSetup();
@@ -1776,7 +1776,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
       for (const warning of result.warnings) {
         pushNotice(screen, { kind: "warn", message: warning });
       }
-      baseModels = reconcileCommittedState(state, baseModels);
+      baseModels = await reconcileCommittedState(state, baseModels);
       anySaved = true;
       return true;
     } catch (error) {

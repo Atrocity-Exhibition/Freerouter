@@ -231,6 +231,25 @@ describe("runModelPicker", () => {
     const cancelResult = await cancelPromise;
     expect(cancelResult.cancelled).toBe(true);
   });
+
+  it("rejects the picker promise when a persisted change fails", async () => {
+    const { input, output } = createTestStreams();
+    const pickerPromise = runModelPicker({
+      models: ["alpha/a:free"],
+      disabled: [],
+      onTest: async () => [],
+      onChange: async () => {
+        throw new Error("disk is full");
+      },
+      input,
+      output,
+      color: false,
+    });
+
+    const rejection = expect(pickerPromise).rejects.toThrow("disk is full");
+    await sendKeys(input, ["x", "q"]);
+    await rejection;
+  });
 });
 
 describe("testSetupModels", () => {
@@ -281,5 +300,26 @@ describe("testSetupModels", () => {
     const falsePositiveCheck = await testSetupModels(["mock/chat:free"], state);
     expect(falsePositiveCheck[0]?.ok).toBe(false);
     expect(falsePositiveCheck[0]?.message).toContain("expected 2");
+  });
+
+  it("tests providers that do not require an API key", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "2" } }] }));
+    });
+    const provider: Provider = {
+      id: "public",
+      name: "Public",
+      base_url: server.url,
+      api_style: "openai",
+      auth: { type: "none" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    };
+    const state = createSetupState({ config: createDefaultConfig(), providers: [provider] });
+
+    await expect(testSetupModels(["public/chat:free"], state)).resolves.toMatchObject([
+      { model: "public/chat:free", ok: true },
+    ]);
   });
 });

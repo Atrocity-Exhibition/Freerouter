@@ -195,18 +195,27 @@ export async function runOrderPicker(options: OrderPickerOptions): Promise<Order
   input.setRawMode?.(true);
   input.resume();
 
-  return new Promise<OrderPickerResult>((resolve) => {
+  return new Promise<OrderPickerResult>((resolve, reject) => {
     let finished = false;
+    let resetting = false;
     let resetApplied = false;
     let pendingSave: Promise<void> = Promise.resolve();
+    let saveError: unknown;
 
     const notifyChange = () => {
       if (!options.onChange) return;
       const snapshot = [...state.list];
-      pendingSave = pendingSave.then(
-        () => Promise.resolve(options.onChange?.(snapshot)),
-        () => Promise.resolve(options.onChange?.(snapshot)),
-      );
+      pendingSave = pendingSave
+        .then(
+          () => Promise.resolve(options.onChange?.(snapshot)),
+          () => Promise.resolve(options.onChange?.(snapshot)),
+        )
+        .then(
+          () => {},
+          (error: unknown) => {
+            saveError ??= error;
+          },
+        );
     };
 
     const finish = (cancelled: boolean) => {
@@ -216,13 +225,17 @@ export async function runOrderPicker(options: OrderPickerOptions): Promise<Order
       input.setRawMode?.(false);
       input.pause();
       output.write("\x1b[?25h\n");
-      void pendingSave.finally(() => {
+      void pendingSave.then(() => {
+        if (saveError !== undefined) {
+          reject(saveError);
+          return;
+        }
         resolve({
           cancelled,
           list: [...state.list],
           ...(resetApplied ? { reset: true } : {}),
         });
-      });
+      }, reject);
     };
 
     const applyMoveBy = (delta: number) => {
@@ -258,13 +271,20 @@ export async function runOrderPicker(options: OrderPickerOptions): Promise<Order
     };
 
     const handleReset = async () => {
-      if (!options.onReset) return;
-      const nextList = await options.onReset();
-      state.list = [...nextList];
-      state.cursor = Math.min(state.cursor, Math.max(0, state.list.length - 1));
-      state.grabbed = false;
-      resetApplied = true;
-      state.message = "Priority order reset to default.";
+      if (!options.onReset || resetting) return;
+      resetting = true;
+      try {
+        const nextList = await options.onReset();
+        state.list = [...nextList];
+        state.cursor = Math.min(state.cursor, Math.max(0, state.list.length - 1));
+        state.grabbed = false;
+        resetApplied = true;
+        state.message = "Priority order reset to default.";
+      } catch (error) {
+        state.message = `Could not reset priority order: ${error instanceof Error ? error.message : String(error)}`;
+      } finally {
+        resetting = false;
+      }
       render(state, output, color, viewport, canReset);
     };
 
@@ -274,6 +294,7 @@ export async function runOrderPicker(options: OrderPickerOptions): Promise<Order
         finish(true);
         return;
       }
+      if (resetting) return;
 
       if (state.searching) {
         switch (key.name) {

@@ -86,6 +86,13 @@ export async function setPreparedKey(
 ): Promise<StoredKeySource> {
   if (plan.kind === "keychain") {
     if (keychainSet(providerId, key)) {
+      if (await keyFileExists()) {
+        const keys = await readKeyFile();
+        if (Object.hasOwn(keys, providerId)) {
+          delete keys[providerId];
+          await writeKeyFile(keys);
+        }
+      }
       return "keychain";
     }
     // The keychain became unavailable after the preflight. Fall back to the
@@ -165,7 +172,7 @@ export async function hasConfiguredKeys(providers: ProviderKeyInfo[]): Promise<b
   } catch {
     return true;
   }
-  return keyFileExists();
+  return false;
 }
 
 export async function applyStagedKeyChanges(
