@@ -10,7 +10,7 @@ The gateway is local-only: it is not a hosted or multi-user service. Embeddings 
 
 Requirements: Node.js 24 or newer, plus `curl`, `tar`, and `npm` (included with Node.js).
 
-Install FreeRouter `v1.1.1` from GitHub with one command:
+Install FreeRouter `v1.2.0` from GitHub with one command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Atrocity-Exhibition/Freerouter/main/install.sh | bash
@@ -61,6 +61,8 @@ Run `freerouter <command> --help` for command-specific options.
 | `freerouter key set <provider>` | Store a provider API key. |
 | `freerouter key list [--json]` | List provider key status. |
 | `freerouter key rm <provider>` | Remove a provider API key. |
+| `freerouter update [--check] [--force] [--json]` | Update FreeRouter to the latest release. |
+| `freerouter uninstall [-y, --yes] [--purge] [--keep-data]` | Uninstall the CLI and optionally remove `~/.freerouter`. |
 
 ## Features
 

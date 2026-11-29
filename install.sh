@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ARCHIVE="https://github.com/Atrocity-Exhibition/Freerouter/archive/refs/tags/v1.1.1.tar.gz"
-INSTALL_PREFIX="${HOME}/.local"
+REPO_ARCHIVE="https://github.com/Atrocity-Exhibition/Freerouter/archive/refs/tags/v1.2.0.tar.gz"
+INSTALL_PREFIX="${FREEROUTER_INSTALL_PREFIX:-${HOME}/.local}"
 INSTALL_BIN="${INSTALL_PREFIX}/bin"
 TEMP_DIR="$(mktemp -d)"
 

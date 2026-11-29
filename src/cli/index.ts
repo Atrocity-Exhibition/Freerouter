@@ -13,6 +13,8 @@ import { statusCommand } from "./commands/status";
 import { syncCommand } from "./commands/sync";
 import { testCommand } from "./commands/test";
 import { tokenCommand } from "./commands/token";
+import { uninstallCommand } from "./commands/uninstall";
+import { updateCommand } from "./commands/update";
 import { usageCommand } from "./commands/usage";
 import { useCommand } from "./commands/use";
 
@@ -38,6 +40,8 @@ export async function main(argv: string[] = process.argv): Promise<void> {
   program.addCommand(tokenCommand());
   program.addCommand(statusCommand());
   program.addCommand(usageCommand());
+  program.addCommand(updateCommand());
+  program.addCommand(uninstallCommand());
 
   program.addHelpText(
     "after",

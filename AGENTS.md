@@ -4,8 +4,8 @@
 
 Gateway M4 reliability + key storage + interactive setup + usage tracking. Implemented: `init`,
 `setup`, `providers`, `sync`, `models`, `start`, `env`, `use`, `test`,
-`chain set|show|clear`, `status`, `usage`, `token rotate`, `key set|rm|list`, provider
-schema/override, SQLite cache, persistent cooldowns and token/latency usage tracking,
+`chain set|show|clear`, `status`, `usage`, `token rotate`, `key set|rm|list`, `update`,
+`uninstall`, provider schema/override, SQLite cache, persistent cooldowns and token/latency usage tracking,
 OS-keychain/local key-file storage, metadata-only request logs, auto routing
 (`free/auto`) with custom named routes (`freerouter/<name>`), global disabled
 providers/models,
@@ -241,7 +241,8 @@ Implemented: `init` (safe to re-run), `setup` (interactive configuration wizard)
 `--search`, `--tools`, `--enabled`, `--all`, `--json`), `start` (`--port`, `--bind`),
 `env` (`--format openai|json`), `use <provider/model>`, `test <provider/model>`
 (`--prompt`, `--json`), `chain set|show|clear`, `status`, `usage` (`--since`, `--by`, `--json`), `token rotate`,
-`key set|rm|list` (`--json` on list). Running `freerouter` with no arguments in
+`key set|rm|list` (`--json` on list), `update` (`--check`, `--force`, `--json`),
+`uninstall` (`--yes`, `--purge`, `--keep-data`). Running `freerouter` with no arguments in
 a TTY opens `setup`.
 
 `setup` navigates submenus back with `Esc` / `←` (staying on the main menu for
