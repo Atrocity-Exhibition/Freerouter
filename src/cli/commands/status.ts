@@ -1,7 +1,9 @@
 import { Command } from "commander";
 import { loadConfig } from "../../config/load";
+import { isModelEnabled } from "../../gateway/resolve";
 import { getActiveCooldowns } from "../../store/cooldowns";
 import { openDatabase } from "../../store/db";
+import { listModels } from "../../store/models";
 import { getUsageReport, getUsageStats } from "../../store/usage";
 import { hostForUrl, probeHost } from "../../util/net";
 
@@ -12,6 +14,11 @@ export function statusCommand(): Command {
     .action(async (options: { json?: boolean }) => {
       const config = await loadConfig();
       const db = openDatabase();
+      const autoDisabled = new Set(config.auto_disabled);
+      const autoActiveCount = listModels(db).filter((row) => {
+        const canonical = `${row.provider}/${row.model_id}`;
+        return isModelEnabled(config, canonical) && !autoDisabled.has(canonical);
+      }).length;
       const status = {
         running: await isRunning(config.bind, config.port),
         bind: config.bind,
@@ -36,9 +43,9 @@ export function statusCommand(): Command {
       const autoSummary = [
         `strategy=${status.auto_strategy}`,
         status.chain.length > 0
-          ? `all enabled (${status.chain.join(" -> ")} first)`
-          : "all enabled",
-        status.auto_disabled.length > 0 ? `${status.auto_disabled.length} disabled` : undefined,
+          ? `${autoActiveCount} active (${status.chain.join(" -> ")} first)`
+          : `${autoActiveCount} active`,
+        status.auto_disabled.length > 0 ? `${status.auto_disabled.length} excluded` : undefined,
       ]
         .filter((part): part is string => part !== undefined)
         .join(", ");

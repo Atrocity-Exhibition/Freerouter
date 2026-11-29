@@ -146,6 +146,7 @@ describe("sync command", () => {
     const output = lines.join("\n");
 
     expect(output).toContain("groq: skipped (no key)");
+    expect(output).not.toContain("Syncing...");
     expect(output).toContain("No configured providers to sync.");
   });
 
@@ -175,6 +176,6 @@ describe("sync command", () => {
     });
 
     const lines = await captureLogs(() => syncCommand().parseAsync(["node", "sync", "gamma"]));
-    expect(lines.join("\n")).toContain("gamma: 1 free / 1 models");
+    expect(lines).toEqual(["Syncing...", "gamma: 1 free / 1 models"]);
   });
 });

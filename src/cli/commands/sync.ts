@@ -58,16 +58,42 @@ export function syncCommand(): Command {
       }
 
       const results: SyncProviderResult[] = [];
+      if (!options.json) {
+        for (const warning of warnings) {
+          console.warn(`warning: ${warning}`);
+        }
+        for (const entry of skipped) {
+          const reason = entry.reason === "disabled" ? "disabled" : "no key";
+          console.log(`${entry.provider}: skipped (${reason})`);
+        }
+      }
+
       if (toSync.length > 0) {
+        if (!options.json) {
+          console.log("Syncing...");
+        }
         const db = openDatabase();
         try {
           for (const provider of toSync) {
             const apiKey = keys.get(provider.id)?.key;
-            results.push(await syncProvider(db, provider, { apiKey }));
+            const result = await syncProvider(db, provider, { apiKey });
+            results.push(result);
+            if (!options.json) {
+              if (result.ok) {
+                console.log(
+                  `${result.provider}: ${result.free_models} free / ${result.total_models} models`,
+                );
+              } else {
+                const status = result.status ? ` (HTTP ${result.status})` : "";
+                console.error(`${result.provider}: failed${status} - ${result.error}`);
+              }
+            }
           }
         } finally {
           db.close();
         }
+      } else if (!options.json) {
+        console.log("No configured providers to sync. Run `freerouter setup` or pass `--all`.");
       }
 
       const failures = results.filter((result) => !result.ok);
@@ -76,27 +102,6 @@ export function syncCommand(): Command {
 
       if (options.json) {
         console.log(JSON.stringify({ results, skipped, warnings }, null, 2));
-      } else {
-        for (const warning of warnings) {
-          console.warn(`warning: ${warning}`);
-        }
-        for (const entry of skipped) {
-          const reason = entry.reason === "disabled" ? "disabled" : "no key";
-          console.log(`${entry.provider}: skipped (${reason})`);
-        }
-        for (const result of results) {
-          if (result.ok) {
-            console.log(
-              `${result.provider}: ${result.free_models} free / ${result.total_models} models`,
-            );
-          } else {
-            const status = result.status ? ` (HTTP ${result.status})` : "";
-            console.error(`${result.provider}: failed${status} - ${result.error}`);
-          }
-        }
-        if (toSync.length === 0) {
-          console.log("No configured providers to sync. Run `freerouter setup` or pass `--all`.");
-        }
       }
 
       if (missingKey) {

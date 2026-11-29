@@ -70,7 +70,7 @@ describe("status command", () => {
 
     expect(output).toContain("Gateway: stopped (http://[::1]:1)");
     expect(output).toContain(
-      "Auto route (free/auto): strategy=priority, all enabled (groq/llama:free first)",
+      "Auto route (free/auto): strategy=priority, 1 active (groq/llama:free first)",
     );
     expect(output).toContain("Custom routes: coding");
     expect(output).toContain("Errors (last hour): 0 (0.0%)");
@@ -78,6 +78,33 @@ describe("status command", () => {
       "Usage totals: 1 req, 100 in, 50 out*, 0.0% err, 150ms avg (estimated)",
     );
     expect(output).toContain("Cooldowns: none");
+  });
+
+  it("counts active and excluded free/auto models excluding globally disabled ones", async () => {
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "groq",
+      [
+        { id: "llama:free", contextLength: 8_000, supportsTools: true },
+        { id: "gemma:free", contextLength: 8_000, supportsTools: true },
+        { id: "qwen:free", contextLength: 8_000, supportsTools: true },
+      ],
+      "2026-01-01T00:00:00.000Z",
+    );
+    db.close();
+
+    await writeConfig({
+      ...createDefaultConfig(),
+      port: 1,
+      auto_disabled: ["groq/gemma:free"],
+      disabled_models: ["groq/qwen:free"],
+    });
+
+    const lines = await captureLogs(() => statusCommand().parseAsync(["node", "status"]));
+    expect(lines.join("\n")).toContain(
+      "Auto route (free/auto): strategy=priority, 1 active, 1 excluded",
+    );
   });
 
   it("includes the bind and routing state in JSON output", async () => {
