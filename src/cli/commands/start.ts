@@ -8,6 +8,7 @@ import { loadProviders } from "../../registry/load";
 import type { Provider } from "../../registry/schema";
 import { openDatabase } from "../../store/db";
 import { listModels } from "../../store/models";
+import { pruneUsage } from "../../store/usage";
 import { syncProvider } from "../../sync/sync-provider";
 import { BadArgumentsError } from "../../util/errors";
 import { displayHost } from "../../util/net";
@@ -98,6 +99,11 @@ export function startCommand(): Command {
       );
 
       const db = openDatabase();
+      try {
+        pruneUsage(db, config.usage_retention_days);
+      } catch {
+        // Retention pruning failure must not block gateway startup.
+      }
       let cachedCount = listModels(db).length;
       if (cachedCount === 0) {
         console.log("Cache is empty; syncing providers...");

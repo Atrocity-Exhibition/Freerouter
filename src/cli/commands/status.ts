@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { loadConfig } from "../../config/load";
 import { getActiveCooldowns } from "../../store/cooldowns";
 import { openDatabase } from "../../store/db";
-import { getUsageStats } from "../../store/usage";
+import { getUsageReport, getUsageStats } from "../../store/usage";
 import { hostForUrl, probeHost } from "../../util/net";
 
 export function statusCommand(): Command {
@@ -23,6 +23,7 @@ export function statusCommand(): Command {
         route_strategies: config.route_strategies,
         cooldowns: getActiveCooldowns(db),
         usage: getUsageStats(db, 1),
+        usage_totals: getUsageReport(db, { by: "model" }).totals,
       };
       db.close();
       if (options.json) {
@@ -57,6 +58,15 @@ export function statusCommand(): Command {
       console.log(`Requests (last hour): ${status.usage.requests}`);
       const rate = `${(status.usage.error_rate * 100).toFixed(1)}%`;
       console.log(`Errors (last hour): ${status.usage.errors} (${rate})`);
+      const totals = status.usage_totals;
+      const reqLabel = totals.requests === 1 ? "req" : "reqs";
+      const totalErrPct = `${(totals.error_rate * 100).toFixed(1)}%`;
+      const avgLat = totals.avg_latency_ms === null ? "-" : `${totals.avg_latency_ms}ms`;
+      const estMarker = totals.estimated ? "*" : "";
+      const estNote = totals.estimated ? " (estimated)" : "";
+      console.log(
+        `Usage totals: ${totals.requests} ${reqLabel}, ${totals.tokens_in.toLocaleString("en-US")} in, ${totals.tokens_out.toLocaleString("en-US")} out${estMarker}, ${totalErrPct} err, ${avgLat} avg${estNote}`,
+      );
       if (status.cooldowns.length === 0) {
         console.log("Cooldowns: none");
       } else {

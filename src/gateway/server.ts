@@ -8,13 +8,19 @@ import type { Provider } from "../registry/schema";
 import { routeChatCompletion } from "../router/fallback";
 import { StrategyRuntimeState } from "../router/strategy";
 import { listModels } from "../store/models";
-import { recordUsage } from "../store/usage";
+import { recordUsage, type UsageEntry } from "../store/usage";
 import { errorMessage } from "../util/errors";
 import { logRequest, type RequestLog } from "../util/logger";
 import { VERSION } from "../version";
 import { gatewayAuth } from "./auth";
 import { openAiError } from "./errors";
 import { isModelEnabled, prepareRoute } from "./resolve";
+import {
+  estimateRequestPromptChars,
+  estimateTokensFromChars,
+  extractResponseUsage,
+  relaySseUsageStream,
+} from "./usage-stream";
 
 export interface GatewayContext {
   config: Config;
@@ -104,6 +110,7 @@ export function createGatewayApp(context: GatewayContext): Hono {
     const startedAt = Date.now();
     const requestId = randomUUID();
     const stream = body.stream === true;
+    const promptChars = estimateRequestPromptChars(body);
     try {
       const result = await routeChatCompletion({
         db: context.db,
@@ -118,11 +125,14 @@ export function createGatewayApp(context: GatewayContext): Hono {
         strategyState,
         rng: context.rng,
         onAttempt: (attempt) =>
-          recordUsage(context.db, {
+          recordUsageSafe(context.db, {
             provider: attempt.provider,
             modelId: attempt.modelId,
+            requestedModel: attempt.requestedModel,
             status: attempt.status,
             latencyMs: attempt.latencyMs,
+            ttfbMs: attempt.ttfbMs,
+            streamed: attempt.streamed,
           }),
       });
 
@@ -144,20 +154,118 @@ export function createGatewayApp(context: GatewayContext): Hono {
           result.tried ? { tried: result.tried } : undefined,
         );
       }
-      const { response, model: answeredModel } = result.value;
+      const {
+        response,
+        model: answeredModel,
+        stripInjectedUsageChunk,
+        startedAt: attemptStartedAt,
+        ttfbMs: headersTtfbMs,
+      } = result.value;
       const slash = answeredModel.indexOf("/");
+      const providerId = answeredModel.slice(0, slash);
+      const modelId = answeredModel.slice(slash + 1);
       logRequestSafe({
         requestId,
         method: "POST",
         path: "/v1/chat/completions",
         model: answeredModel,
-        provider: answeredModel.slice(0, slash),
+        provider: providerId,
         status: response.status,
         latency_ms: Date.now() - startedAt,
       });
-      return new Response(response.body, {
+
+      if (!response.ok) {
+        return new Response(response.body, {
+          status: response.status,
+          headers: relayHeaders(response, answeredModel, stream, false),
+        });
+      }
+
+      if (stream) {
+        if (!response.body) {
+          recordUsageSafe(context.db, {
+            provider: providerId,
+            modelId,
+            requestedModel: requested,
+            status: response.status,
+            latencyMs: Date.now() - attemptStartedAt,
+            ttfbMs: headersTtfbMs,
+            tokensIn: estimateTokensFromChars(promptChars),
+            tokensOut: 0,
+            estimated: true,
+            streamed: true,
+          });
+          return new Response(null, {
+            status: response.status,
+            headers: relayHeaders(response, answeredModel, true, true),
+          });
+        }
+
+        let ttfbMs = headersTtfbMs;
+        const relayedBody = relaySseUsageStream(response.body, {
+          promptChars,
+          stripInjectedUsageChunk,
+          signal: c.req.raw.signal,
+          onFirstByte: () => {
+            ttfbMs = Date.now() - attemptStartedAt;
+          },
+          onComplete: (summary) => {
+            recordUsageSafe(context.db, {
+              provider: providerId,
+              modelId,
+              requestedModel: requested,
+              status: summary.aborted ? "aborted" : response.status,
+              latencyMs: Date.now() - attemptStartedAt,
+              ttfbMs,
+              tokensIn: summary.tokensIn,
+              tokensOut: summary.tokensOut,
+              estimated: summary.estimated,
+              streamed: true,
+            });
+          },
+        });
+        return new Response(relayedBody, {
+          status: response.status,
+          headers: relayHeaders(response, answeredModel, true, true),
+        });
+      }
+
+      let rawText: string;
+      try {
+        rawText = await response.text();
+      } catch (error) {
+        if (c.req.raw.signal.aborted) {
+          recordUsageSafe(context.db, {
+            provider: providerId,
+            modelId,
+            requestedModel: requested,
+            status: "aborted",
+            latencyMs: Date.now() - attemptStartedAt,
+            ttfbMs: headersTtfbMs,
+            tokensIn: estimateTokensFromChars(promptChars),
+            tokensOut: 0,
+            estimated: true,
+            streamed: false,
+          });
+        }
+        throw error;
+      }
+      const usage = extractResponseUsage(rawText, promptChars);
+      recordUsageSafe(context.db, {
+        provider: providerId,
+        modelId,
+        requestedModel: requested,
         status: response.status,
-        headers: relayHeaders(response, answeredModel, stream, response.ok),
+        latencyMs: Date.now() - attemptStartedAt,
+        ttfbMs: headersTtfbMs,
+        tokensIn: usage.tokensIn,
+        tokensOut: usage.tokensOut,
+        estimated: usage.estimated,
+        streamed: false,
+      });
+      return new Response(rawText, {
+        status: response.status,
+        headers: relayHeaders(response, answeredModel, false, true),
       });
     } catch (error) {
       if (c.req.raw.signal.aborted) {
@@ -229,4 +337,12 @@ function logRequestSafe(entry: RequestLog): void {
   void logRequest(entry).catch((error) => {
     console.error(`warning: could not write request log: ${errorMessage(error)}`);
   });
+}
+
+function recordUsageSafe(db: DatabaseSync, entry: UsageEntry): void {
+  try {
+    recordUsage(db, entry);
+  } catch (error) {
+    console.error(`warning: could not record usage: ${errorMessage(error)}`);
+  }
 }

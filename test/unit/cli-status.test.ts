@@ -10,6 +10,7 @@ import { createDefaultConfig } from "../../src/config/schema";
 import { writeUserProvider } from "../../src/registry/user-providers";
 import { openDatabase } from "../../src/store/db";
 import { upsertModels } from "../../src/store/models";
+import { recordUsage } from "../../src/store/usage";
 
 let home: string;
 
@@ -52,6 +53,18 @@ describe("status command", () => {
       routes: { coding: ["groq/llama:free"] },
     });
 
+    const db = openDatabase();
+    recordUsage(db, {
+      provider: "groq",
+      modelId: "llama:free",
+      status: 200,
+      latencyMs: 150,
+      tokensIn: 100,
+      tokensOut: 50,
+      estimated: true,
+    });
+    db.close();
+
     const lines = await captureLogs(() => statusCommand().parseAsync(["node", "status"]));
     const output = lines.join("\n");
 
@@ -61,6 +74,9 @@ describe("status command", () => {
     );
     expect(output).toContain("Custom routes: coding");
     expect(output).toContain("Errors (last hour): 0 (0.0%)");
+    expect(output).toContain(
+      "Usage totals: 1 req, 100 in, 50 out*, 0.0% err, 150ms avg (estimated)",
+    );
     expect(output).toContain("Cooldowns: none");
   });
 
@@ -83,6 +99,12 @@ describe("status command", () => {
       auto_strategy: "priority",
       routes: ["coding"],
       route_strategies: {},
+      usage_totals: {
+        requests: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        estimated: false,
+      },
     });
   });
 });

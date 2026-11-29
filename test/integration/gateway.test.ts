@@ -29,6 +29,7 @@ const config: Config = {
   sync_interval_hours: 6,
   log_level: "info",
   request_timeout_ms: 1_000,
+  usage_retention_days: 90,
 };
 
 const providerBase: Omit<Provider, "base_url"> = {
@@ -339,6 +340,133 @@ describe("gateway", () => {
     }
     expect(rest).toContain("second");
     expect(rest).toContain("[DONE]");
+  });
+
+  it("records non-streaming token usage, requested_model on fallback, and survives stats errors", async () => {
+    let calls = 0;
+    server = await startMockServer((_req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        res.writeHead(429, { "retry-after": "60" });
+        res.end(JSON.stringify({ error: "rate limited" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: "ok" } }],
+          usage: { prompt_tokens: 21, completion_tokens: 9, total_tokens: 30 },
+        }),
+      );
+    });
+
+    const app = appFor(server.url, { chain: ["mock/chat:free", "mock/backup:free"] });
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "free/auto",
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    });
+    expect(response.status).toBe(200);
+    await response.json();
+
+    const rows = db
+      .prepare(
+        "SELECT provider, model_id, requested_model, status, ttfb_ms, tokens_in, tokens_out, estimated, streamed FROM usage ORDER BY id ASC",
+      )
+      .all() as Array<Record<string, unknown>>;
+    expect(rows).toEqual([
+      expect.objectContaining({
+        provider: "mock",
+        model_id: "chat:free",
+        requested_model: "free/auto",
+        status: 429,
+        estimated: 0,
+        streamed: 0,
+      }),
+      expect.objectContaining({
+        provider: "mock",
+        model_id: "backup:free",
+        requested_model: "free/auto",
+        status: 200,
+        tokens_in: 21,
+        tokens_out: 9,
+        estimated: 0,
+        streamed: 0,
+      }),
+    ]);
+    expect(typeof rows[1]?.ttfb_ms).toBe("number");
+  });
+
+  it("injects stream_options for streaming, strips injected usage chunk, and captures tokens", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n');
+      res.write(
+        'data: {"choices":[],"usage":{"prompt_tokens":14,"completion_tokens":6,"total_tokens":20}}\n\n',
+      );
+      res.end("data: [DONE]\n\n");
+    });
+
+    const app = appFor(server.url);
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/chat:free",
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    const sentBody = JSON.parse(server.requests[0]?.body ?? "{}") as {
+      stream_options?: { include_usage?: boolean };
+    };
+    expect(sentBody.stream_options).toEqual({ include_usage: true });
+
+    const text = await response.text();
+    expect(text).toContain("hello");
+    expect(text).toContain("data: [DONE]");
+    expect(text).not.toContain('"usage"');
+
+    const row = db
+      .prepare(
+        "SELECT requested_model, status, tokens_in, tokens_out, estimated, streamed FROM usage ORDER BY id DESC LIMIT 1",
+      )
+      .get() as Record<string, unknown>;
+    expect(row).toMatchObject({
+      requested_model: "mock/chat:free",
+      status: 200,
+      tokens_in: 14,
+      tokens_out: 6,
+      estimated: 0,
+      streamed: 1,
+    });
+  });
+
+  it("never breaks a gateway response if usage recording fails", async () => {
+    server = await startMockServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "still ok" } }] }));
+    });
+    const app = appFor(server.url);
+    db.exec("DROP TABLE usage");
+
+    const response = await app.request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mock/chat:free",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      choices: [{ message: { content: "still ok" } }],
+    });
   });
 
   it("returns 404 for an unknown model", async () => {

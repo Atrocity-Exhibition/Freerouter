@@ -34,6 +34,7 @@ const config: Config = {
   sync_interval_hours: 6,
   log_level: "info",
   request_timeout_ms: 1_000,
+  usage_retention_days: 90,
 };
 
 beforeEach(() => {

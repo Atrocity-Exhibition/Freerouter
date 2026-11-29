@@ -29,8 +29,11 @@ export interface RouteOptions {
   onAttempt?: (attempt: {
     provider: string;
     modelId: string;
-    status: number;
+    requestedModel: string;
+    status: number | "aborted";
     latencyMs: number;
+    ttfbMs?: number;
+    streamed: boolean;
   }) => void;
 }
 
@@ -133,14 +136,34 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
           signal: options.signal,
         });
       } catch (error) {
-        if (options.signal?.aborted) throw error;
+        if (options.signal?.aborted) {
+          try {
+            options.onAttempt?.({
+              provider: provider.id,
+              modelId: model.model_id,
+              requestedModel: options.requested,
+              status: "aborted",
+              latencyMs: Date.now() - attemptStartedAt,
+              streamed: options.body.stream === true,
+            });
+          } catch {
+            // Stats failure must never break a request.
+          }
+          throw error;
+        }
         const transient = error instanceof UpstreamTimeoutError || error instanceof UpstreamError;
-        options.onAttempt?.({
-          provider: provider.id,
-          modelId: model.model_id,
-          status: error instanceof UpstreamTimeoutError ? 504 : 502,
-          latencyMs: Date.now() - attemptStartedAt,
-        });
+        try {
+          options.onAttempt?.({
+            provider: provider.id,
+            modelId: model.model_id,
+            requestedModel: options.requested,
+            status: error instanceof UpstreamTimeoutError ? 504 : 502,
+            latencyMs: Date.now() - attemptStartedAt,
+            streamed: options.body.stream === true,
+          });
+        } catch {
+          // Stats failure must never break a request.
+        }
         if (transient && attempt === 0) {
           continue;
         }
@@ -160,17 +183,24 @@ export async function routeChatCompletion(options: RouteOptions): Promise<RouteR
         break;
       }
 
-      options.onAttempt?.({
-        provider: provider.id,
-        modelId: model.model_id,
-        status: result.response.status,
-        latencyMs: Date.now() - attemptStartedAt,
-      });
       if (result.response.ok) {
         if (allowFallback) {
           options.strategyState?.recordSuccess(options.requested, candidate, ordered.length);
         }
         return { ok: true, value: result };
+      }
+      try {
+        options.onAttempt?.({
+          provider: provider.id,
+          modelId: model.model_id,
+          requestedModel: options.requested,
+          status: result.response.status,
+          latencyMs: Date.now() - attemptStartedAt,
+          ttfbMs: result.ttfbMs,
+          streamed: options.body.stream === true,
+        });
+      } catch {
+        // Stats failure must never break a request.
       }
       const status = result.response.status;
       if (status >= 500 && status <= 599 && attempt === 0) {

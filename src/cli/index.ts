@@ -13,6 +13,7 @@ import { statusCommand } from "./commands/status";
 import { syncCommand } from "./commands/sync";
 import { testCommand } from "./commands/test";
 import { tokenCommand } from "./commands/token";
+import { usageCommand } from "./commands/usage";
 import { useCommand } from "./commands/use";
 
 export async function main(argv: string[] = process.argv): Promise<void> {
@@ -36,6 +37,7 @@ export async function main(argv: string[] = process.argv): Promise<void> {
   program.addCommand(chainCommand());
   program.addCommand(tokenCommand());
   program.addCommand(statusCommand());
+  program.addCommand(usageCommand());
 
   program.addHelpText(
     "after",

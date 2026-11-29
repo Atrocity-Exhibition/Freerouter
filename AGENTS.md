@@ -229,7 +229,7 @@ Implemented: `init` (safe to re-run), `setup` (interactive configuration wizard)
 `providers` (`--enabled`, `--json`), `sync [provider]` (`--all`, `--json`), `models` (`--provider`,
 `--search`, `--tools`, `--enabled`, `--all`, `--json`), `start` (`--port`, `--bind`),
 `env` (`--format openai|json`), `use <provider/model>`, `test <provider/model>`
-(`--prompt`, `--json`), `chain set|show|clear`, `status`, `token rotate`,
+(`--prompt`, `--json`), `chain set|show|clear`, `status`, `usage` (`--since`, `--by`, `--json`), `token rotate`,
 `key set|rm|list` (`--json` on list). Running `freerouter` with no arguments in
 a TTY opens `setup`.
 

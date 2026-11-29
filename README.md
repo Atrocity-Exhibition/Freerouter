@@ -10,7 +10,7 @@ The gateway is local-only: it is not a hosted or multi-user service. Embeddings 
 
 Requirements: Node.js 24 or newer, plus `curl`, `tar`, and `npm` (included with Node.js).
 
-Install FreeRouter `v1.0.2` from GitHub with one command:
+Install FreeRouter `v1.1.0` from GitHub with one command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Atrocity-Exhibition/Freerouter/main/install.sh | bash
@@ -56,6 +56,7 @@ Run `freerouter <command> --help` for command-specific options.
 | `freerouter test <provider/model> [--prompt <text>] [--json]` | Test a model with a prompt. |
 | `freerouter chain set\|show\|clear` | Manage the `free/auto` priority list. |
 | `freerouter status` | Show gateway, routing, cooldown, and usage status. |
+| `freerouter usage [--since <duration>] [--by model\|provider\|day] [--json]` | Show token usage and request statistics. |
 | `freerouter token rotate [--json]` | Generate a new gateway token. |
 | `freerouter key set <provider>` | Store a provider API key. |
 | `freerouter key list [--json]` | List provider key status. |

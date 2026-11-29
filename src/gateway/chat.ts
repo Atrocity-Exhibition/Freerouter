@@ -2,6 +2,7 @@ import { applyProviderAuth } from "../registry/auth";
 import type { Provider } from "../registry/schema";
 import { joinUrl } from "../sync/fetch-models";
 import { errorMessage } from "../util/errors";
+import { prepareChatRequestBody } from "./usage-stream";
 
 const HOP_BY_HOP_HEADERS = new Set([
   "accept-encoding",
@@ -47,6 +48,9 @@ export interface ForwardChatOptions {
 export interface ForwardChatResult {
   response: Response;
   model: string;
+  stripInjectedUsageChunk: boolean;
+  startedAt: number;
+  ttfbMs: number;
 }
 
 export async function forwardChatCompletion(
@@ -64,6 +68,7 @@ export async function forwardChatCompletion(
   } = options;
   const url = joinUrl(provider.base_url, "/chat/completions");
   const stream = body.stream === true;
+  const { body: preparedBody, stripInjectedUsageChunk } = prepareChatRequestBody(body);
   const headers = buildUpstreamHeaders({
     clientHeaders,
     provider,
@@ -77,14 +82,21 @@ export async function forwardChatCompletion(
     (candidate): candidate is AbortSignal => candidate !== undefined,
   );
 
+  const startedAt = Date.now();
   try {
     const response = await fetchImpl(url, {
       method: "POST",
       headers,
-      body: JSON.stringify({ ...body, model: modelId }),
+      body: JSON.stringify({ ...preparedBody, model: modelId }),
       signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
     });
-    return { response, model: `${provider.id}/${modelId}` };
+    return {
+      response,
+      model: `${provider.id}/${modelId}`,
+      stripInjectedUsageChunk,
+      startedAt,
+      ttfbMs: Date.now() - startedAt,
+    };
   } catch (error) {
     if (timeoutController.signal.aborted) {
       throw new UpstreamTimeoutError(provider.id);

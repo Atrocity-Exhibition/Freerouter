@@ -36,6 +36,7 @@ export const configSchema = z.object({
   sync_interval_hours: z.number().positive(),
   log_level: logLevelSchema,
   request_timeout_ms: z.number().int().positive(),
+  usage_retention_days: z.number().int().positive().default(90),
 });
 
 export type Config = z.infer<typeof configSchema>;
@@ -59,5 +60,6 @@ export function createDefaultConfig(): Config {
     sync_interval_hours: 6,
     log_level: "info",
     request_timeout_ms: 60_000,
+    usage_retention_days: 90,
   };
 }

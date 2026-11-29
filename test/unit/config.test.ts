@@ -63,6 +63,7 @@ describe("config", () => {
     expect(loaded.disabled_providers).toEqual([]);
     expect(loaded.disabled_models).toEqual([]);
     expect(loaded.routes).toEqual({});
+    expect(loaded.usage_retention_days).toBe(90);
   });
 
   it("rejects invalid route names containing slashes", () => {

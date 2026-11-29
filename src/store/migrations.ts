@@ -31,6 +31,13 @@ const MIGRATIONS: string[] = [
       tokens_out INTEGER
     );
   `,
+  `
+    ALTER TABLE usage ADD COLUMN requested_model TEXT;
+    ALTER TABLE usage ADD COLUMN ttfb_ms INTEGER;
+    ALTER TABLE usage ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE usage ADD COLUMN streamed INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage(ts);
+  `,
 ];
 
 export function migrate(db: DatabaseSync): void {
