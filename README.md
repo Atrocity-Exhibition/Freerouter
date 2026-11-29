@@ -67,7 +67,8 @@ Run `freerouter <command> --help` for command-specific options.
 - OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions`, including streaming.
 - `free/auto` routing across active, enabled cached models and named routes exposed as `freerouter/<name>`.
 - Ten routing strategies: `priority`, `fill-first`, `auto`, `context-optimized`, `least-used`, `lkgp`, `p2c`, `round-robin`, `random`, and `strict-random`.
-- Interactive model selection, route ordering, route import/export, provider setup, and key management.
+- Interactive model selection (live model testing, test all, and disabling failed models), route ordering, route import/export, provider setup, and key management (`Esc` goes back; `Ctrl+C` quits).
+- Local token usage, latency, and TTFB tracking (`freerouter usage`, `freerouter status`), with 90-day default retention and character-based fallback estimation when providers omit token counts.
 - Provider registry based on YAML; user definitions can override shipped providers.
 - Local OS-keychain storage when available; otherwise a plaintext key file with mode `0600`.
 - Metadata-only request logs. FreeRouter does not log prompts or responses.

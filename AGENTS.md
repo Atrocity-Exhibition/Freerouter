@@ -2,10 +2,10 @@
 
 ## Status
 
-Gateway M4 reliability + key storage + interactive setup. Implemented: `init`,
+Gateway M4 reliability + key storage + interactive setup + usage tracking. Implemented: `init`,
 `setup`, `providers`, `sync`, `models`, `start`, `env`, `use`, `test`,
-`chain set|show|clear`, `status`, `token rotate`, `key set|rm|list`, provider
-schema/override, SQLite cache, persistent cooldowns and usage tracking,
+`chain set|show|clear`, `status`, `usage`, `token rotate`, `key set|rm|list`, provider
+schema/override, SQLite cache, persistent cooldowns and token/latency usage tracking,
 OS-keychain/local key-file storage, metadata-only request logs, auto routing
 (`free/auto`) with custom named routes (`freerouter/<name>`), global disabled
 providers/models,
@@ -86,7 +86,8 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   require code changes. User files in `~/.freerouter/providers/` override
   shipped files with the same `id`.
 - Required fields: `id`, `name`, `base_url`, `api_style`, `auth`, `free_rule`.
-  Only `api_style: openai` is in scope for v1.
+  `auth.type` supports `bearer`, `header`, and `none` (`key_env` is optional for
+  keyless providers). Only `api_style: openai` is in scope for v1.
 - `free_rule` types: `suffix`, `prefix`, `price_zero` (prompt and completion
   prices both `0`), `allowlist`.
 - Malformed provider YAML is skipped with a warning, never crashes the gateway.
@@ -142,15 +143,19 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
 
 ## Sync, cache, cooldowns
 
-- SQLite `cache.db` tables: `models`, `cooldowns`, `usage`.
+- SQLite `cache.db` tables: `models`, `cooldowns`, `usage` (schema v2 tracks
+  `requested_model`, `status`, `latency_ms`, `ttfb_ms`, `tokens_in`, `tokens_out`,
+  `estimated`, `streamed`). `usage_retention_days` (default `90`) is pruned on
+  `freerouter start`.
 - A model missing from a resync is marked inactive, never deleted. This keeps
   favorites and chains intact through temporary provider outages.
 - M3 reads provider keys from `key_env` first, then the OS keychain or
   `keys.json`. `providers` reports `env`, `keychain`, `file`, or `missing`.
 - `gateway start` preloads keys once; per-request gateway code never prompts.
-- `start` syncs when the cache is empty, skips providers whose `key_env` is
-  unset, and resyncs every `sync_interval_hours` while running. Config, token,
-  and key changes require a gateway restart.
+- `start` syncs when the cache is empty, skips providers declaring `key_env`
+  with no resolved key (keyless providers still sync), and resyncs every
+  `sync_interval_hours` while running. Config, token, and key changes require a
+  gateway restart.
 - Cooldown behavior:
   - `429`: honor `Retry-After`, else 60s.
   - `5xx`/timeout: retry once on the same model, then fall back; 30s cooldown.
@@ -199,10 +204,15 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   `priority`, `fill-first`, `auto` (live multi-factor scorer),
   `context-optimized`, `least-used`, `lkgp`, `p2c`, `round-robin`, `random`, and
   `strict-random`.
-- Forward the body unchanged except: strip the provider prefix and replace the
-  auth header with the provider key. Drop the client `authorization`, `cookie`,
-  `host`, `content-length`, `accept-encoding`, and hop-by-hop headers. Pass SSE
-  through unbuffered. Add `x-freerouter-model` to successful responses.
+- Forward the body unchanged except: strip the provider prefix, replace the
+  auth header with the provider key, and for `stream: true` requests inject
+  `stream_options: { include_usage: true }` unless already set by the client
+  (stripping the trailing empty-choices usage chunk when injected). Drop the
+  client `authorization`, `cookie`, `host`, `content-length`, `accept-encoding`,
+  and hop-by-hop headers. Pass SSE through unbuffered. Add `x-freerouter-model`
+  to successful responses. When an upstream response omits token counts,
+  estimate tokens (`Math.ceil(chars / 4)`, `estimated: true`); mid-stream client
+  disconnects record `"aborted"` without inflating error rates.
 
 ## Gateway API
 
@@ -217,8 +227,9 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   appear when active, enabled, and non-cooling.
 - Errors use the OpenAI error shape plus a `freerouter` field. Implemented codes:
   400 `invalid_request`, 401 `invalid_gateway_token`, 404 `model_not_found`, 424
-  `provider_key_missing`, 502 `upstream_error`, 504 `upstream_timeout`.
-  `all_models_failed` is returned when every candidate in an alias route fails.
+  `provider_key_missing`, 424 `provider_key_invalid`, 500 `internal_error`, 502
+  `upstream_error`, 504 `upstream_timeout`. `all_models_failed` is returned when
+  every candidate in an alias route fails.
 - Upstream non-2xx responses pass through with their status and body.
 - Logs are metadata-only JSON lines in `~/.freerouter/logs/`, rotated daily,
   with 7 days kept.
@@ -244,10 +255,14 @@ includes all active enabled models by default (no Add option) and supports
 `Disable / enable models` (`auto_disabled`), `Priority order` (interactive
 order picker updating `config.chain` via grab/drop, `u`/`d`, `t` top, `b`
 bottom, `s` find, `r` reset), `Strategy` (`auto_strategy`), and `Update` (tests
-every active model with a `1+1` prompt and disables failures in `auto_disabled`).
-Each custom route has a model list (add, interactive reorder, remove, clear),
-`Strategy` (`route_strategies`), `Update` (removes failures from the route),
-and delete.
+every active model with live progress using a `1+1` prompt and lets you disable
+selected failures in `auto_disabled`). Each custom route has a model list (add,
+interactive reorder, remove, clear), `Strategy` (`route_strategies`), `Update`
+(tests route models with live progress and lets you remove selected failures
+from the route), and delete.
+`freerouter status` includes a one-line `Usage totals:` summary (`usage_totals`
+in `--json`); `freerouter usage` supports `--since <duration>`,
+`--by model|provider|day`, and `--json`.
 `Import / export routes` reads and writes a JSON file
 (`{ "auto": [...], "auto_disabled": [...], "auto_strategy": "...", "routes": { "name": [...] }, "route_strategies": { "name": "..." } }`,
 default `~/.freerouter/routes.json`); import merges custom routes and their
