@@ -8,12 +8,16 @@ export interface ModelPickerTestResult {
   latencyMs?: number;
 }
 
+export interface ModelPickerTestHooks {
+  onProgress?: (completed: number, total: number, latest: ModelPickerTestResult) => void;
+  signal?: AbortSignal;
+}
+
 export interface ModelPickerOptions {
   models: string[];
   disabled: string[];
-  primaryModel?: string;
-  onTest: (models: string[]) => Promise<ModelPickerTestResult[]>;
-  onChange?: (snapshot: { disabled: string[]; primaryModel?: string }) => void | Promise<void>;
+  onTest: (models: string[], hooks?: ModelPickerTestHooks) => Promise<ModelPickerTestResult[]>;
+  onChange?: (snapshot: { disabled: string[] }) => void | Promise<void>;
   input?: Readable & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown };
   output?: Writable & { isTTY?: boolean; columns?: number; rows?: number };
   color?: boolean;
@@ -22,7 +26,6 @@ export interface ModelPickerOptions {
 export interface ModelPickerResult {
   cancelled: boolean;
   disabled: string[];
-  primaryModel?: string;
 }
 
 export type ModelPickerFn = (options: ModelPickerOptions) => Promise<ModelPickerResult>;
@@ -36,9 +39,11 @@ interface PickerState {
   searching: boolean;
   selected: Set<string>;
   disabled: Set<string>;
-  primaryModel?: string;
   results: Map<string, ModelPickerTestResult>;
   testing: boolean;
+  testingAll: boolean;
+  testingProgress?: { completed: number; total: number; latest?: ModelPickerTestResult };
+  confirmDisableFailed: string[] | null;
   message?: string;
 }
 
@@ -62,9 +67,10 @@ export function createPickerState(options: ModelPickerOptions): PickerState {
     searching: false,
     selected: new Set(),
     disabled: new Set(options.disabled),
-    primaryModel: options.primaryModel,
     results: new Map(),
     testing: false,
+    testingAll: false,
+    confirmDisableFailed: null,
   };
 }
 
@@ -108,7 +114,8 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
   const selectedCount = state.selected.size;
   const title = `FreeRouter models  ${shown}/${total} shown${selectedCount > 0 ? `  ${selectedCount} selected` : ""}`;
   const helpNav = "↑/↓ move  •  space select  •  s search";
-  const helpActions = "d primary  •  x disable  •  t test  •  enter/q back";
+  const helpActions =
+    "x disable  •  t test  •  u test all  •  f disable failed  •  enter/esc/q back";
   const searchLine = state.searching
     ? `Search: ${state.query}█`
     : state.query
@@ -138,9 +145,6 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
     const cursor = index === state.cursor ? ">" : " ";
     const selected = state.selected.has(model) ? "[x]" : "[ ]";
     const tags: string[] = [];
-    if (state.primaryModel === model) {
-      tags.push(paint("32", "[primary]", color));
-    }
     if (state.disabled.has(model)) {
       tags.push(paint("33", "[disabled]", color));
     }
@@ -163,16 +167,39 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
   }
   lines.push("");
   if (state.testing) {
-    lines.push(paint("33", "Testing models...", color));
+    const progress = state.testingProgress;
+    if (state.testingAll) {
+      const counts = progress ? ` (${progress.completed}/${progress.total})` : "";
+      const latest = progress?.latest
+        ? ` — ${progress.latest.model}: ${progress.latest.ok ? "ok" : "fail"}`
+        : "";
+      lines.push(
+        paint(
+          "33",
+          `Testing all ${progress?.total ?? state.models.length} model(s) (this may take a while)...${counts}${latest}`,
+          color,
+        ),
+      );
+    } else {
+      const counts =
+        progress && progress.total > 1 ? ` (${progress.completed}/${progress.total})` : "";
+      lines.push(paint("33", `Testing models...${counts}`, color));
+    }
+  } else if (state.confirmDisableFailed !== null) {
+    lines.push(
+      paint(
+        "33",
+        state.message ?? `Disable ${state.confirmDisableFailed.length} failed model(s)? (y/n)`,
+        color,
+      ),
+    );
   } else if (state.message) {
     lines.push(state.message);
   } else {
     const current = currentModel(state);
     const result = current ? state.results.get(current) : undefined;
     lines.push(
-      current
-        ? `Current: ${current}${state.primaryModel === current ? " (primary)" : ""}${result ? ` — ${result.message}` : ""}`
-        : "No model selected",
+      current ? `Current: ${current}${result ? ` — ${result.message}` : ""}` : "No model selected",
     );
   }
 
@@ -204,12 +231,12 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
     let finished = false;
     let pendingSave: Promise<void> = Promise.resolve();
     let saveError: unknown;
+    let activeTestController: AbortController | undefined;
 
     const notifyChange = () => {
       if (!options.onChange) return;
       const snapshot = {
         disabled: [...state.disabled].sort(),
-        primaryModel: state.primaryModel,
       };
       pendingSave = pendingSave
         .then(
@@ -227,6 +254,7 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
     const finish = (cancelled: boolean) => {
       if (finished) return;
       finished = true;
+      activeTestController?.abort();
       input.removeListener("keypress", onKey);
       input.setRawMode?.(false);
       input.pause();
@@ -239,7 +267,6 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         resolve({
           cancelled,
           disabled: [...state.disabled].sort(),
-          primaryModel: state.primaryModel,
         });
       }, reject);
     };
@@ -259,26 +286,34 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         }
       }
       state.message = `${allDisabled ? "Enabled" : "Disabled"} ${targets.length} model(s).`;
-      if (state.primaryModel && state.disabled.has(state.primaryModel)) {
-        state.primaryModel = undefined;
-        state.message += " Primary model cleared because it was disabled.";
-      }
       notifyChange();
     };
 
-    const setDefault = () => {
-      const model = currentModel(state);
-      if (!model) {
-        state.message = "No model selected.";
-        return;
+    const failedEnabledModels = (results?: ModelPickerTestResult[]): string[] => {
+      if (results) {
+        return results
+          .filter((result) => !result.ok && !state.disabled.has(result.model))
+          .map((result) => result.model);
       }
-      if (state.disabled.has(model)) {
-        state.message = `Cannot set ${model} as primary while it is disabled. Press x to enable it first.`;
-        return;
+      return [...state.results.values()]
+        .filter((result) => !result.ok && !state.disabled.has(result.model))
+        .map((result) => result.model);
+    };
+
+    const disableFailedModels = (targets: string[]) => {
+      let count = 0;
+      for (const model of targets) {
+        if (!state.disabled.has(model)) {
+          state.disabled.add(model);
+          count += 1;
+        }
       }
-      state.primaryModel = model;
-      state.message = `Primary model: ${model}`;
-      notifyChange();
+      if (count > 0) {
+        state.message = `Disabled ${count} failed model(s).`;
+        notifyChange();
+      } else {
+        state.message = "No failed models to disable.";
+      }
     };
 
     const toggleSelection = () => {
@@ -292,27 +327,68 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
       state.message = `${state.selected.size} model(s) selected.`;
     };
 
-    const runTests = async () => {
-      const targets = targetModels(state);
+    const runTests = async (targets: string[], all: boolean) => {
       if (targets.length === 0) {
         state.message = "No model selected.";
         render(state, output, color, viewport);
         return;
       }
+      const controller = new AbortController();
+      activeTestController = controller;
       state.testing = true;
-      state.message = `Testing ${targets.length} model(s)...`;
+      state.testingAll = all;
+      state.testingProgress = { completed: 0, total: targets.length };
+      state.confirmDisableFailed = null;
+      state.message = all
+        ? `Testing all ${targets.length} model(s) (this may take a while)...`
+        : `Testing ${targets.length} model(s)...`;
       render(state, output, color, viewport);
       try {
-        const results = await options.onTest(targets);
+        const results = await options.onTest(targets, {
+          signal: controller.signal,
+          onProgress: (completed, total, latest) => {
+            if (finished || controller.signal.aborted) return;
+            state.results.set(latest.model, latest);
+            state.testingProgress = { completed, total, latest };
+            render(state, output, color, viewport);
+          },
+        });
+        if (finished || controller.signal.aborted) {
+          return;
+        }
         for (const result of results) {
           state.results.set(result.model, result);
         }
-        state.message = summarizeResults(results);
+        const summary = summarizeResults(results);
+        const newlyFailed = failedEnabledModels(results);
+        if (all) {
+          if (newlyFailed.length > 0) {
+            state.confirmDisableFailed = newlyFailed;
+            state.message = `${summary} Disable ${newlyFailed.length} failed model(s)? (y/n)`;
+          } else if (results.some((result) => !result.ok)) {
+            state.message = `${summary} (failed models already disabled)`;
+          } else {
+            state.message = `Tested all ${results.length} model(s): all passed.`;
+          }
+        } else if (newlyFailed.length > 0) {
+          state.message = `${summary} Press f to disable ${newlyFailed.length} failed model(s).`;
+        } else {
+          state.message = summary;
+        }
       } catch (error) {
-        state.message = `Test failed: ${error instanceof Error ? error.message : String(error)}`;
+        if (!finished && !controller.signal.aborted) {
+          state.message = `Test failed: ${error instanceof Error ? error.message : String(error)}`;
+        }
       } finally {
+        if (activeTestController === controller) {
+          activeTestController = undefined;
+        }
         state.testing = false;
-        render(state, output, color, viewport);
+        state.testingAll = false;
+        state.testingProgress = undefined;
+        if (!finished) {
+          render(state, output, color, viewport);
+        }
       }
     };
 
@@ -323,6 +399,34 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         return;
       }
       if (state.testing) {
+        if (key.name === "escape" || key.name === "q") {
+          finish(false);
+        }
+        return;
+      }
+
+      if (state.confirmDisableFailed !== null) {
+        const lower = str?.toLowerCase();
+        if (lower === "y" || key.name === "y") {
+          const targets = state.confirmDisableFailed;
+          state.confirmDisableFailed = null;
+          disableFailedModels(targets);
+          render(state, output, color, viewport);
+          return;
+        }
+        if (
+          lower === "n" ||
+          key.name === "n" ||
+          key.name === "escape" ||
+          key.name === "return" ||
+          key.name === "enter" ||
+          key.name === "q"
+        ) {
+          state.confirmDisableFailed = null;
+          state.message = "Kept failed model(s) enabled. Press f to disable failed models anytime.";
+          render(state, output, color, viewport);
+          return;
+        }
         return;
       }
 
@@ -411,12 +515,21 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         case "x":
           toggleDisabled();
           break;
-        case "d":
-          setDefault();
-          break;
         case "t":
-          void runTests();
+          void runTests(targetModels(state), false);
           return;
+        case "u":
+          void runTests([...state.models], true);
+          return;
+        case "f": {
+          const targets = failedEnabledModels();
+          if (targets.length === 0) {
+            state.message = "No failed models to disable.";
+          } else {
+            disableFailedModels(targets);
+          }
+          break;
+        }
         case "s":
           state.searching = true;
           state.message = undefined;

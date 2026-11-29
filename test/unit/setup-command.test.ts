@@ -24,6 +24,7 @@ import { openDatabase } from "../../src/store/db";
 import { listModels, upsertModels } from "../../src/store/models";
 
 const CANCEL = Symbol("cancel");
+const BACK = Symbol("back");
 
 function createScriptedPrompts(steps: Array<unknown>): {
   prompts: SetupPrompts;
@@ -71,7 +72,7 @@ function createScriptedPrompts(steps: Array<unknown>): {
     multiselect: async () => next() as never,
     text: async (options) => {
       const value = next();
-      if (value !== CANCEL && options.validate) {
+      if (value !== CANCEL && value !== BACK && options.validate) {
         const error = options.validate(String(value));
         if (error) {
           throw new Error(`Prompt validation failed: ${error}`);
@@ -81,7 +82,7 @@ function createScriptedPrompts(steps: Array<unknown>): {
     },
     password: async (options) => {
       const value = next();
-      if (value !== CANCEL && options.validate) {
+      if (value !== CANCEL && value !== BACK && options.validate) {
         const error = options.validate(String(value));
         if (error) {
           throw new Error(`Prompt validation failed: ${error}`);
@@ -91,6 +92,7 @@ function createScriptedPrompts(steps: Array<unknown>): {
     },
     confirm: async () => next() as never,
     isCancel: (value) => value === CANCEL,
+    isBack: (value) => value === BACK,
   };
 
   return { prompts, notes, warnings, errors, outros, selectOptionSnapshots };
@@ -246,7 +248,6 @@ describe("freerouter setup command", () => {
     const { modelPicker, calls: pickerCalls } = createScriptedModelPicker({
       cancelled: false,
       disabled: ["beta/m1:free"],
-      primaryModel: "beta/m2:free",
     });
 
     const result = await runSetupSession({
@@ -260,12 +261,11 @@ describe("freerouter setup command", () => {
     expect(pickerCalls).toHaveLength(1);
     expect(pickerCalls[0]?.models).toEqual(["alpha/a1:free", "beta/m1:free", "beta/m2:free"]);
     expect(pickerCalls[0]?.disabled).toEqual([]);
-    expect(pickerCalls[0]?.primaryModel).toBeUndefined();
 
     const saved = await loadConfig();
     expect(saved.disabled_providers).toEqual(["alpha"]);
     expect(saved.disabled_models).toEqual(["beta/m1:free"]);
-    expect(saved.chain).toEqual(["beta/m2:free"]);
+    expect(saved.chain).toEqual([]);
     expect(saved.routes).toEqual({ coding: ["beta/m2:free"] });
     expect("compression" in (saved as Record<string, unknown>)).toBe(false);
 
@@ -276,7 +276,7 @@ describe("freerouter setup command", () => {
     expect(providers.some((provider) => provider.id === "myprov")).toBe(true);
   });
 
-  it("clears the saved auto chain when the model picker clears its primary model", async () => {
+  it("preserves existing auto chain when editing disabled models in the model picker", async () => {
     await writeConfig({
       ...createDefaultConfig(),
       chain: ["alpha/fast:free", "alpha/backup:free"],
@@ -305,13 +305,14 @@ describe("freerouter setup command", () => {
     const { prompts } = createScriptedPrompts(["models", "exit"]);
     const picker = createScriptedModelPicker({
       cancelled: false,
-      disabled: [],
-      primaryModel: undefined,
+      disabled: ["alpha/backup:free"],
     });
 
     await runSetupSession({ isTty: true, prompts, modelPicker: picker.modelPicker });
 
-    expect((await loadConfig()).chain).toEqual([]);
+    const saved = await loadConfig();
+    expect(saved.disabled_models).toEqual(["alpha/backup:free"]);
+    expect(saved.chain).toEqual(["alpha/fast:free", "alpha/backup:free"]);
   });
 
   it("deletes user provider override and stored key on confirmation and warns on active key_env", async () => {
@@ -575,7 +576,6 @@ describe("freerouter setup command", () => {
     const livePicker = createScriptedModelPicker({
       cancelled: false,
       disabled: [],
-      primaryModel: "alpha/fast:free",
     });
 
     const saved = await runSetupSession({
@@ -595,7 +595,7 @@ describe("freerouter setup command", () => {
       fetchModelsFn: async () => syncedModels,
     });
     expect(saved).toEqual({ saved: true, cancelled: false });
-    expect((await loadConfig()).chain).toEqual(["alpha/fast:free"]);
+    expect((await loadConfig()).disabled_models).toEqual([]);
 
     const dbAfterSave = openDatabase();
     const persisted = listModels(dbAfterSave);
@@ -689,6 +689,82 @@ describe("freerouter setup command", () => {
       inputRootLeft.write("\x1b[C"); // right -> One
     }, 20);
     await expect(promiseRootLeft).resolves.toBe("one");
+  });
+
+  it("maps Escape to backValue on submenus and ignores Escape on root menus (only Ctrl+C cancels)", async () => {
+    const inputSub = new PassThrough();
+    const outputSub = new PassThrough();
+    const promiseSub = selectWithArrows(
+      {
+        message: "Submenu",
+        options: [
+          { value: "one", label: "One" },
+          { value: "back", label: "Back" },
+        ],
+        backValue: "back",
+      },
+      { input: inputSub, output: outputSub },
+    );
+    setTimeout(() => {
+      inputSub.write("\x1b");
+    }, 20);
+    await expect(promiseSub).resolves.toBe("back");
+
+    const inputRoot = new PassThrough();
+    const outputRoot = new PassThrough();
+    const promiseRoot = selectWithArrows(
+      {
+        message: "Root",
+        options: [{ value: "one", label: "One" }],
+      },
+      { input: inputRoot, output: outputRoot },
+    );
+    setTimeout(() => {
+      inputRoot.write("\x1b"); // ignored on root menu
+    }, 20);
+    setTimeout(() => {
+      inputRoot.write("\r"); // select One instead of cancelling
+    }, 100);
+    await expect(promiseRoot).resolves.toBe("one");
+
+    const inputCtrlC = new PassThrough();
+    const outputCtrlC = new PassThrough();
+    const promiseCtrlC = selectWithArrows(
+      {
+        message: "Submenu",
+        options: [
+          { value: "one", label: "One" },
+          { value: "back", label: "Back" },
+        ],
+        backValue: "back",
+      },
+      { input: inputCtrlC, output: outputCtrlC },
+    );
+    setTimeout(() => {
+      inputCtrlC.write("\x03");
+    }, 20);
+    const ctrlCResult = await promiseCtrlC;
+    expect(typeof ctrlCResult).toBe("symbol");
+  });
+
+  it("treats Escape/back sentinel in subprompts as going back and only Ctrl+C as quitting setup", async () => {
+    await writeConfig(createDefaultConfig());
+    const { prompts } = createScriptedPrompts([
+      "providers",
+      "add",
+      BACK, // Escape during Add custom provider returns to Configure providers
+      "back", // Back to main menu
+      "routing",
+      "custom",
+      "create",
+      BACK, // Escape during Create custom route returns to Custom routes
+      "back",
+      "back",
+      "exit",
+    ]);
+
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: false, cancelled: false });
   });
 
   it("resumes shared input stream across consecutive selectWithArrows prompts", async () => {
@@ -798,7 +874,7 @@ describe("freerouter setup command", () => {
       "providers",
       "provider:alpha",
       "key",
-      CANCEL, // Esc while typing key -> returns to provider menu, does not exit setup
+      BACK, // Esc while typing key -> returns to provider menu, does not exit setup
       "key",
       "   ", // empty Enter -> returns to provider menu without changing key
       "back",

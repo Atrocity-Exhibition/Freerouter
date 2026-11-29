@@ -95,12 +95,12 @@ describe("model picker state helpers", () => {
 });
 
 describe("runModelPicker", () => {
-  it("supports s search (not /), space multi-select, x disable, d primary, t test, and onChange", async () => {
+  it("supports s search (not /), space multi-select, x disable, t test, and onChange without d primary", async () => {
     const { input, output, chunks } = createTestStreams();
     const onTest = vi.fn(async (models: string[]) =>
       models.map((model) => ({ model, ok: true, message: "ok (12ms): 2", latencyMs: 12 })),
     );
-    const changes: Array<{ disabled: string[]; primaryModel?: string }> = [];
+    const changes: Array<{ disabled: string[] }> = [];
 
     const pickerPromise = runModelPicker({
       models: ["alpha/a:free", "beta/b:free", "beta/c:free"],
@@ -133,36 +133,29 @@ describe("runModelPicker", () => {
 
     await sendKeys(input, [
       "x", // disable both selected beta models
-      "d", // try setting disabled beta/c:free as primary (should block)
+      "d", // d primary was removed and should be a no-op
       "x", // re-enable selected models
-      "d", // set beta/c:free as primary
       "q", // exit picker
     ]);
     const result = await pickerPromise;
     expect(result.cancelled).toBe(false);
-    expect(onTest).toHaveBeenCalledWith(["beta/b:free", "beta/c:free"]);
+    expect(onTest).toHaveBeenCalledWith(["beta/b:free", "beta/c:free"], expect.any(Object));
     expect(result.disabled).toEqual([]);
-    expect(result.primaryModel).toBe("beta/c:free");
-    expect(changes).toEqual([
-      { disabled: ["beta/b:free", "beta/c:free"], primaryModel: undefined },
-      { disabled: [], primaryModel: undefined },
-      { disabled: [], primaryModel: "beta/c:free" },
-    ]);
+    expect(changes).toEqual([{ disabled: ["beta/b:free", "beta/c:free"] }, { disabled: [] }]);
     const rendered = chunks.join("");
     expect(rendered).toContain("↑/↓ move  •  space select  •  s search");
-    expect(rendered).toContain("d primary  •  x disable  •  t test  •  enter/q back");
+    expect(rendered).toContain("x disable  •  t test  •  u test all");
+    expect(rendered).not.toContain("d primary");
     expect(rendered).not.toContain("s or /");
-    expect(rendered).toContain("Cannot set beta/c:free as primary while it is disabled");
   });
 
-  it("clears search with s + escape, sets primary with d, and scrolls viewport", async () => {
+  it("clears search with s + escape, scrolls viewport, and exits back on escape", async () => {
     const { input, output, chunks } = createTestStreams(15); // viewport = 5
     const models = Array.from({ length: 8 }, (_, idx) => `prov/model-${idx}:free`);
 
     const pickerPromise = runModelPicker({
       models,
       disabled: ["prov/model-0:free"],
-      primaryModel: "prov/model-0:free",
       onTest: async () => [],
       input,
       output,
@@ -177,46 +170,67 @@ describe("runModelPicker", () => {
       { key: "\x1b", waitMs: 550 }, // escape clears search query and exits search mode (readline 500ms timeout)
       "\x1b[H", // home jumps back to top (prov/model-0:free)
       "j", // cursor -> 1 (prov/model-1:free)
-      "d", // set primary -> prov/model-1:free
       "\x1b[B", // down -> 2
       "\x1b[B", // down -> 3
       "\x1b[B", // down -> 4
       "\x1b[B", // down -> 5 (scrolls viewport)
       "\x1b[B", // down -> 6
       "x", // disable prov/model-6:free
-      "q", // done
+      { key: "\x1b", waitMs: 550 }, // escape exits back without cancelling setup
     ]);
 
     const result = await pickerPromise;
     expect(result).toEqual({
       cancelled: false,
       disabled: ["prov/model-0:free", "prov/model-6:free"],
-      primaryModel: "prov/model-1:free",
     });
     const rendered = chunks.join("");
     expect(rendered).toContain("↑ more");
     expect(rendered).toContain("↓ more");
   });
 
-  it("clears primaryModel if the primary model is disabled and cancels on Ctrl+C", async () => {
-    const { input, output } = createTestStreams();
+  it("cancels only on Ctrl+C and tests all models with u + progress + option to disable failed", async () => {
+    const { input, output, chunks } = createTestStreams();
+    const changes: Array<{ disabled: string[] }> = [];
 
-    const donePromise = runModelPicker({
-      models: ["alpha/a:free"],
+    const pickerPromise = runModelPicker({
+      models: ["alpha/a:free", "beta/b:free", "gamma/c:free"],
       disabled: [],
-      primaryModel: "alpha/a:free",
-      onTest: async () => [],
+      onTest: async (targets, hooks) => {
+        const results = [
+          { model: "alpha/a:free", ok: true, message: "ok (10ms): 2", latencyMs: 10 },
+          { model: "beta/b:free", ok: false, message: "HTTP 502: bad", latencyMs: 15 },
+          { model: "gamma/c:free", ok: false, message: "timeout", latencyMs: 20 },
+        ];
+        for (let i = 0; i < results.length; i += 1) {
+          const r = results[i];
+          if (!r) continue;
+          hooks?.onProgress?.(i + 1, targets.length, r);
+        }
+        return results;
+      },
+      onChange: (snapshot) => {
+        changes.push(snapshot);
+      },
       input,
       output,
       color: false,
     });
-    await sendKeys(input, ["x", "q"]);
-    const doneResult = await donePromise;
-    expect(doneResult).toEqual({
+
+    await sendKeys(input, ["u"]);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await sendKeys(input, ["y", "q"]);
+
+    const result = await pickerPromise;
+    expect(result).toEqual({
       cancelled: false,
-      disabled: ["alpha/a:free"],
-      primaryModel: undefined,
+      disabled: ["beta/b:free", "gamma/c:free"],
     });
+    expect(changes).toEqual([{ disabled: ["beta/b:free", "gamma/c:free"] }]);
+    const rendered = chunks.join("");
+    expect(rendered).toContain("Testing all 3 model(s)");
+    expect(rendered).toContain("Disable 2 failed model(s)? (y/n)");
+    expect(rendered).toContain("Disabled 2 failed model(s).");
 
     const cancelStreams = createTestStreams();
     const cancelPromise = runModelPicker({
@@ -230,6 +244,56 @@ describe("runModelPicker", () => {
     await sendKeys(cancelStreams.input, ["\x03"]);
     const cancelResult = await cancelPromise;
     expect(cancelResult.cancelled).toBe(true);
+  });
+
+  it("allows keeping failed models on n/esc and disabling them later with f", async () => {
+    const { input, output } = createTestStreams();
+
+    const pickerPromise = runModelPicker({
+      models: ["alpha/a:free", "beta/b:free"],
+      disabled: [],
+      onTest: async () => [
+        { model: "alpha/a:free", ok: true, message: "ok" },
+        { model: "beta/b:free", ok: false, message: "fail" },
+      ],
+      input,
+      output,
+      color: false,
+    });
+
+    await sendKeys(input, ["u"]);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await sendKeys(input, ["n", "f", "q"]);
+
+    const result = await pickerPromise;
+    expect(result).toEqual({
+      cancelled: false,
+      disabled: ["beta/b:free"],
+    });
+  });
+
+  it("aborts in-flight test-all and goes back without quitting when Escape is pressed", async () => {
+    const { input, output } = createTestStreams();
+    let aborted = false;
+
+    const pickerPromise = runModelPicker({
+      models: ["alpha/a:free", "beta/b:free"],
+      disabled: [],
+      onTest: (_targets, hooks) =>
+        new Promise((_resolve, reject) => {
+          hooks?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new Error("Aborted"));
+          });
+        }),
+      input,
+      output,
+      color: false,
+    });
+
+    await sendKeys(input, ["u", { key: "\x1b", waitMs: 550 }]);
+    await expect(pickerPromise).resolves.toEqual({ cancelled: false, disabled: [] });
+    expect(aborted).toBe(true);
   });
 
   it("rejects the picker promise when a persisted change fails", async () => {

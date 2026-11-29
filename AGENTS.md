@@ -233,6 +233,12 @@ Implemented: `init` (safe to re-run), `setup` (interactive configuration wizard)
 `key set|rm|list` (`--json` on list). Running `freerouter` with no arguments in
 a TTY opens `setup`.
 
+`setup` navigates submenus back with `Esc` / `←` (staying on the main menu for
+`Esc`), and quits only on `Ctrl+C` (or `Exit`). `Configure models` opens the
+interactive model picker (`x` disable, `t` test selected/current, `u` test all
+with live progress, `f` or post-test `y/n` prompt to disable failed models, `s`
+search, `Enter`/`Esc`/`q` back).
+
 `setup` → `Configure routing` edits `free/auto` and custom routes. `free/auto`
 includes all active enabled models by default (no Add option) and supports
 `Disable / enable models` (`auto_disabled`), `Priority order` (interactive

@@ -1,3 +1,4 @@
+import type { Key } from "node:readline";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import { styleText } from "node:util";
 import * as clack from "@clack/prompts";
@@ -20,6 +21,7 @@ import { listRoutingStrategies } from "../../router/strategy";
 import { type CommitSetupOptions, commitSetupState } from "../../setup/commit";
 import {
   type ModelPickerFn,
+  type ModelPickerTestHooks,
   type ModelPickerTestResult,
   runModelPicker,
 } from "../../setup/model-picker";
@@ -96,6 +98,7 @@ export interface SetupPrompts {
   }): Promise<string | symbol>;
   confirm(options: { message: string; initialValue?: boolean }): Promise<boolean | symbol>;
   isCancel(value: unknown): boolean;
+  isBack?(value: unknown): boolean;
 }
 
 export type FetchModelsFn = (options: {
@@ -118,6 +121,29 @@ export interface RunSetupResult {
 }
 
 const CANCEL_SENTINEL = Symbol("setup-cancel");
+const BACK_SENTINEL = Symbol("setup-back");
+
+let escapeAliasSuppressCount = 0;
+let savedEscapeAlias: "cancel" | "up" | "down" | "left" | "right" | "space" | "enter" | undefined;
+
+async function withoutClackEscapeAlias<T>(fn: () => Promise<T>): Promise<T> {
+  if (escapeAliasSuppressCount === 0) {
+    savedEscapeAlias = clack.settings.aliases.get("escape");
+    clack.settings.aliases.delete("escape");
+  }
+  escapeAliasSuppressCount += 1;
+  try {
+    return await fn();
+  } finally {
+    escapeAliasSuppressCount -= 1;
+    if (escapeAliasSuppressCount === 0) {
+      if (savedEscapeAlias !== undefined) {
+        clack.settings.aliases.set("escape", savedEscapeAlias);
+      }
+      savedEscapeAlias = undefined;
+    }
+  }
+}
 
 export interface ArrowSelectDeps {
   input?: Readable & {
@@ -167,24 +193,79 @@ export async function selectWithArrows<T>(
     proxy.write(chunk);
   };
 
+  const onKeypress = (_str: string | undefined, key: Key) => {
+    if (key?.name === "escape" && options.backValue !== undefined) {
+      wentBack = true;
+      controller.abort();
+    }
+  };
+
   source.on("data", onData);
+  proxy.on("keypress", onKeypress);
   source.resume();
   try {
-    const result = await clack.select({
-      message:
-        options.backValue !== undefined
-          ? `${options.message}  ← back • →/enter select`
-          : options.message,
-      options: options.options as never,
-      input: proxy,
-      output,
-      signal: controller.signal,
-    });
+    const result = await withoutClackEscapeAlias(() =>
+      clack.select({
+        message:
+          options.backValue !== undefined
+            ? `${options.message}  ←/esc back • →/enter select`
+            : options.message,
+        options: options.options as never,
+        input: proxy,
+        output,
+        signal: controller.signal,
+      }),
+    );
     if (wentBack && options.backValue !== undefined) {
       return options.backValue;
     }
     return result as T | symbol;
   } finally {
+    proxy.off("keypress", onKeypress);
+    source.off("data", onData);
+    source.pause?.();
+    proxy.end();
+  }
+}
+
+async function runClackPromptWithBack<T>(
+  run: (input: Readable, output: Writable, signal: AbortSignal) => Promise<T | symbol>,
+  deps: ArrowSelectDeps = {},
+): Promise<T | symbol> {
+  const source = deps.input ?? process.stdin;
+  const output = deps.output ?? process.stdout;
+  const proxy = new PassThrough() as PassThrough & {
+    isTTY?: boolean;
+    setRawMode?: (mode: boolean) => unknown;
+  };
+  proxy.isTTY = source.isTTY;
+  proxy.setRawMode = (mode: boolean) => source.setRawMode?.(mode);
+
+  const controller = new AbortController();
+  let wentBack = false;
+
+  const onData = (chunk: Buffer | string) => {
+    proxy.write(chunk);
+  };
+
+  const onKeypress = (_str: string | undefined, key: Key) => {
+    if (key?.name === "escape") {
+      wentBack = true;
+      controller.abort();
+    }
+  };
+
+  source.on("data", onData);
+  proxy.on("keypress", onKeypress);
+  source.resume();
+  try {
+    const result = await withoutClackEscapeAlias(() => run(proxy, output, controller.signal));
+    if (wentBack) {
+      return BACK_SENTINEL;
+    }
+    return result;
+  } finally {
+    proxy.off("keypress", onKeypress);
     source.off("data", onData);
     source.pause?.();
     proxy.end();
@@ -205,29 +286,53 @@ function createClackPrompts(): SetupPrompts {
     error: (message) => clack.log.error(message),
     select: (options) => selectWithArrows(options),
     multiselect: (options) =>
-      clack.multiselect({
-        message: options.message,
-        options: options.options as never,
-        initialValues: options.initialValues as never,
-        required: options.required,
-      }) as Promise<never>,
+      runClackPromptWithBack((input, output, signal) =>
+        clack.multiselect({
+          message: options.message,
+          options: options.options as never,
+          initialValues: options.initialValues as never,
+          required: options.required,
+          input,
+          output,
+          signal,
+        }),
+      ) as Promise<never>,
     text: (options) =>
-      clack.text({
-        ...options,
-        validate: options.validate
-          ? (value: string | undefined) => options.validate?.(value ?? "")
-          : undefined,
-      }),
+      runClackPromptWithBack((input, output, signal) =>
+        clack.text({
+          ...options,
+          input,
+          output,
+          signal,
+          validate: options.validate
+            ? (value: string | undefined) => options.validate?.(value ?? "")
+            : undefined,
+        }),
+      ),
     password: (options) =>
-      clack.password({
-        ...options,
-        mask: "*",
-        validate: options.validate
-          ? (value: string | undefined) => options.validate?.(value ?? "")
-          : undefined,
-      }),
-    confirm: (options) => clack.confirm(options),
+      runClackPromptWithBack((input, output, signal) =>
+        clack.password({
+          ...options,
+          mask: "*",
+          input,
+          output,
+          signal,
+          validate: options.validate
+            ? (value: string | undefined) => options.validate?.(value ?? "")
+            : undefined,
+        }),
+      ),
+    confirm: (options) =>
+      runClackPromptWithBack((input, output, signal) =>
+        clack.confirm({
+          ...options,
+          input,
+          output,
+          signal,
+        }),
+      ),
     isCancel: (value) => clack.isCancel(value),
+    isBack: (value) => value === BACK_SENTINEL,
   };
 }
 
@@ -372,10 +477,13 @@ function activeEnabledModels(state: SetupState, models: ModelRow[]): string[] {
 async function promptSelectOrCancel<T>(
   prompts: SetupPrompts,
   options: Parameters<SetupPrompts["select"]>[0],
-): Promise<T | typeof CANCEL_SENTINEL> {
+): Promise<T | typeof CANCEL_SENTINEL | typeof BACK_SENTINEL> {
   const value = await prompts.select(options);
   if (prompts.isCancel(value)) {
     return CANCEL_SENTINEL;
+  }
+  if (prompts.isBack?.(value)) {
+    return BACK_SENTINEL;
   }
   return value as T;
 }
@@ -383,10 +491,13 @@ async function promptSelectOrCancel<T>(
 async function promptTextOrCancel(
   prompts: SetupPrompts,
   options: Parameters<SetupPrompts["text"]>[0],
-): Promise<string | typeof CANCEL_SENTINEL> {
+): Promise<string | typeof CANCEL_SENTINEL | typeof BACK_SENTINEL> {
   const value = await prompts.text(options);
   if (prompts.isCancel(value)) {
     return CANCEL_SENTINEL;
+  }
+  if (prompts.isBack?.(value)) {
+    return BACK_SENTINEL;
   }
   return String(value);
 }
@@ -394,10 +505,13 @@ async function promptTextOrCancel(
 async function promptPasswordOrCancel(
   prompts: SetupPrompts,
   options: Parameters<SetupPrompts["password"]>[0],
-): Promise<string | typeof CANCEL_SENTINEL> {
+): Promise<string | typeof CANCEL_SENTINEL | typeof BACK_SENTINEL> {
   const value = await prompts.password(options);
   if (prompts.isCancel(value)) {
     return CANCEL_SENTINEL;
+  }
+  if (prompts.isBack?.(value)) {
+    return BACK_SENTINEL;
   }
   return String(value);
 }
@@ -429,6 +543,7 @@ async function addCustomProviderFlow(
     },
   });
   if (id === CANCEL_SENTINEL) return false;
+  if (id === BACK_SENTINEL) return true;
   const providerId = id.trim();
 
   const name = await promptTextOrCancel(prompts, {
@@ -437,6 +552,7 @@ async function addCustomProviderFlow(
     validate: (value) => (value.trim().length === 0 ? "Display name is required." : undefined),
   });
   if (name === CANCEL_SENTINEL) return false;
+  if (name === BACK_SENTINEL) return true;
 
   const baseUrl = await promptTextOrCancel(prompts, {
     message: "Base URL (OpenAI-compatible)",
@@ -454,17 +570,21 @@ async function addCustomProviderFlow(
     },
   });
   if (baseUrl === CANCEL_SENTINEL) return false;
+  if (baseUrl === BACK_SENTINEL) return true;
 
-  const ruleType = await prompts.select<FreeRule["type"]>({
+  const ruleType = await prompts.select<FreeRule["type"] | "__back__">({
     message: "Free model rule",
+    backValue: "__back__",
     options: [
       { value: "suffix", label: "suffix", hint: "e.g. :free" },
       { value: "prefix", label: "prefix", hint: "e.g. free/" },
       { value: "allowlist", label: "allowlist", hint: "explicit model IDs" },
       { value: "price_zero", label: "price_zero", hint: "prompt and completion price == 0" },
+      { value: "__back__", label: "Back" },
     ],
   });
   if (prompts.isCancel(ruleType)) return false;
+  if (prompts.isBack?.(ruleType) || ruleType === "__back__") return true;
 
   let freeRule: FreeRule;
   if (ruleType === "suffix") {
@@ -475,6 +595,7 @@ async function addCustomProviderFlow(
       validate: (value) => (value.trim().length === 0 ? "Suffix is required." : undefined),
     });
     if (suffix === CANCEL_SENTINEL) return false;
+    if (suffix === BACK_SENTINEL) return true;
     freeRule = { type: "suffix", value: suffix.trim() };
   } else if (ruleType === "prefix") {
     const prefix = await promptTextOrCancel(prompts, {
@@ -484,6 +605,7 @@ async function addCustomProviderFlow(
       validate: (value) => (value.trim().length === 0 ? "Prefix is required." : undefined),
     });
     if (prefix === CANCEL_SENTINEL) return false;
+    if (prefix === BACK_SENTINEL) return true;
     freeRule = { type: "prefix", value: prefix.trim() };
   } else if (ruleType === "allowlist") {
     const allowlistRaw = await promptTextOrCancel(prompts, {
@@ -498,6 +620,7 @@ async function addCustomProviderFlow(
       },
     });
     if (allowlistRaw === CANCEL_SENTINEL) return false;
+    if (allowlistRaw === BACK_SENTINEL) return true;
     freeRule = {
       type: "allowlist",
       value: allowlistRaw
@@ -521,11 +644,13 @@ async function addCustomProviderFlow(
     },
   });
   if (keyEnv === CANCEL_SENTINEL) return false;
+  if (keyEnv === BACK_SENTINEL) return true;
 
   const secret = await promptPasswordOrCancel(prompts, {
     message: "API key (optional, leave empty to skip)",
   });
   if (secret === CANCEL_SENTINEL) return false;
+  if (secret === BACK_SENTINEL) return true;
 
   const provider: Provider = {
     id: providerId,
@@ -627,7 +752,8 @@ async function manageSingleProviderFlow(
       const secret = await promptPasswordOrCancel(prompts, {
         message: `API key for ${provider.id} (Esc or empty Enter to go back)`,
       });
-      if (secret === CANCEL_SENTINEL) continue;
+      if (secret === CANCEL_SENTINEL) return false;
+      if (secret === BACK_SENTINEL) continue;
       const trimmedSecret = secret.trim();
       if (trimmedSecret.length === 0) continue;
       stageProviderKey(state, provider.id, trimmedSecret);
@@ -669,7 +795,7 @@ async function manageSingleProviderFlow(
         initialValue: false,
       });
       if (prompts.isCancel(confirmed)) return false;
-      if (!confirmed) continue;
+      if (prompts.isBack?.(confirmed) || !confirmed) continue;
 
       stageProviderDelete(state, provider.id);
       if (provider.key_env && process.env[provider.key_env]) {
@@ -713,7 +839,7 @@ async function configureProvidersFlow(
       backValue: "back",
     });
     if (choice === CANCEL_SENTINEL) return false;
-    if (choice === "back") return true;
+    if (choice === BACK_SENTINEL || choice === "back") return true;
 
     if (choice === "add") {
       const ok = await addCustomProviderFlow(state, prompts, screen, fetchModelsFn, persistSetup);
@@ -743,27 +869,39 @@ export const MODEL_TEST_PROMPT = "What's 1+1? Reply with only the number.";
 export async function testSetupModels(
   models: string[],
   state: SetupState,
+  hooks?: ModelPickerTestHooks,
 ): Promise<ModelPickerTestResult[]> {
   const providers = new Map(effectiveProviders(state).map((provider) => [provider.id, provider]));
   const results: ModelPickerTestResult[] = [];
 
   for (const canonical of models) {
+    if (hooks?.signal?.aborted) {
+      break;
+    }
     const slash = canonical.indexOf("/");
     const providerId = slash > 0 ? canonical.slice(0, slash) : canonical;
     const modelId = slash > 0 ? canonical.slice(slash + 1) : "";
     const provider = providers.get(providerId);
     if (!provider) {
-      results.push({ model: canonical, ok: false, message: "provider not found" });
+      const entry: ModelPickerTestResult = {
+        model: canonical,
+        ok: false,
+        message: "provider not found",
+      };
+      results.push(entry);
+      hooks?.onProgress?.(results.length, models.length, entry);
       continue;
     }
 
     const apiKey = setupProviderKey(state, provider);
     if (!apiKey && provider.key_env) {
-      results.push({
+      const entry: ModelPickerTestResult = {
         model: canonical,
         ok: false,
         message: provider.key_env ? `missing key (${provider.key_env})` : "missing key",
-      });
+      };
+      results.push(entry);
+      hooks?.onProgress?.(results.length, models.length, entry);
       continue;
     }
 
@@ -779,36 +917,46 @@ export async function testSetupModels(
         },
         apiKey: apiKey ?? "",
         timeoutMs: state.config.request_timeout_ms,
+        signal: hooks?.signal,
       });
       const latencyMs = Date.now() - started;
       const text = await response.text();
       if (!response.ok) {
-        results.push({
+        const entry: ModelPickerTestResult = {
           model: canonical,
           ok: false,
           message: `HTTP ${response.status}: ${truncateText(text, 120)}`,
           latencyMs,
-        });
+        };
+        results.push(entry);
+        hooks?.onProgress?.(results.length, models.length, entry);
         continue;
       }
 
       const reply = extractChatReply(text).trim();
       const ok = /\b2\b/.test(reply);
-      results.push({
+      const entry: ModelPickerTestResult = {
         model: canonical,
         ok,
         message: ok
           ? `ok (${latencyMs}ms): ${truncateText(reply, 80)}`
           : `expected 2, got: ${truncateText(reply, 80)}`,
         latencyMs,
-      });
+      };
+      results.push(entry);
+      hooks?.onProgress?.(results.length, models.length, entry);
     } catch (error) {
-      results.push({
+      if (hooks?.signal?.aborted) {
+        break;
+      }
+      const entry: ModelPickerTestResult = {
         model: canonical,
         ok: false,
         message: errorMessage(error),
         latencyMs: Date.now() - started,
-      });
+      };
+      results.push(entry);
+      hooks?.onProgress?.(results.length, models.length, entry);
     }
   }
 
@@ -835,14 +983,10 @@ async function configureModelsFlow(
     return true;
   }
 
-  const applySnapshot = async (snapshot: { disabled: string[]; primaryModel?: string }) => {
+  const applySnapshot = async (snapshot: { disabled: string[] }) => {
     const nextDisabled = new Set(snapshot.disabled);
     for (const canonical of pickerModels) {
       toggleModelDisabled(state, canonical, nextDisabled.has(canonical));
-    }
-    if (snapshot.primaryModel !== state.config.chain[0]) {
-      const rest = state.config.chain.filter((model) => model !== snapshot.primaryModel);
-      setAutoChain(state, snapshot.primaryModel ? [snapshot.primaryModel, ...rest] : []);
     }
     if (hasUnsavedChanges(state)) {
       await persistSetup();
@@ -852,8 +996,7 @@ async function configureModelsFlow(
   const result = await modelPicker({
     models: pickerModels,
     disabled: state.config.disabled_models,
-    primaryModel: state.config.chain[0],
-    onTest: (targets) => testSetupModels(targets, state),
+    onTest: (targets, hooks) => testSetupModels(targets, state, hooks),
     onChange: applySnapshot,
   });
   if (result.cancelled) {
@@ -912,7 +1055,7 @@ async function editCandidateListFlow(
       backValue: "back",
     });
     if (prompts.isCancel(action)) return { action: "cancel" };
-    if (action === "back") return { action: "save", list };
+    if (prompts.isBack?.(action) || action === "back") return { action: "save", list };
     if (action === "delete_route") return { action: "delete" };
     if (action === "clear") {
       list.splice(0, list.length);
@@ -940,7 +1083,7 @@ async function editCandidateListFlow(
         ],
       });
       if (chosen === CANCEL_SENTINEL) return { action: "cancel" };
-      if (chosen !== "__back__") {
+      if (chosen !== BACK_SENTINEL && chosen !== "__back__") {
         list.push(chosen);
         await onChange?.([...list]);
       }
@@ -978,7 +1121,7 @@ async function editCandidateListFlow(
         ],
       });
       if (prompts.isCancel(chosen)) return { action: "cancel" };
-      if (chosen !== "__back__") {
+      if (!prompts.isBack?.(chosen) && chosen !== "__back__") {
         list.splice(Number(chosen), 1);
         await onChange?.([...list]);
       }
@@ -1037,7 +1180,8 @@ async function updateRouteModelsFlow(
     initialValues: failing,
     required: false,
   });
-  if (prompts.isCancel(chosen) || !Array.isArray(chosen)) return "cancel";
+  if (prompts.isCancel(chosen)) return "cancel";
+  if (prompts.isBack?.(chosen) || !Array.isArray(chosen)) return "done";
   if (chosen.length === 0) return "done";
 
   const removed = new Set(chosen);
@@ -1163,7 +1307,8 @@ async function updateAutoRouteModelsFlow(
     initialValues: failing,
     required: false,
   });
-  if (prompts.isCancel(chosen) || !Array.isArray(chosen)) return "cancel";
+  if (prompts.isCancel(chosen)) return "cancel";
+  if (prompts.isBack?.(chosen) || !Array.isArray(chosen)) return "done";
   if (chosen.length === 0) return "done";
 
   for (const model of chosen) {
@@ -1200,7 +1345,7 @@ async function selectStrategyFlow(
     ],
   });
   if (choice === CANCEL_SENTINEL) return "cancel";
-  if (choice !== "__back__") {
+  if (choice !== BACK_SENTINEL && choice !== "__back__") {
     const selected = choice as RoutingStrategy;
     if (selected !== currentStrategy) {
       await onChange(selected);
@@ -1270,7 +1415,7 @@ async function editAutoRouteFlow(
       ],
     });
     if (choice === CANCEL_SENTINEL) return "cancel";
-    if (choice === "back") return "back";
+    if (choice === BACK_SENTINEL || choice === "back") return "back";
 
     if (choice === "disable") {
       const candidateSet = new Set([...enabled, ...state.config.auto_disabled]);
@@ -1294,7 +1439,8 @@ async function editAutoRouteFlow(
         initialValues: [...state.config.auto_disabled],
         required: false,
       });
-      if (prompts.isCancel(chosen) || !Array.isArray(chosen)) return "cancel";
+      if (prompts.isCancel(chosen)) return "cancel";
+      if (prompts.isBack?.(chosen) || !Array.isArray(chosen)) continue;
 
       const nextDisabled = new Set(chosen);
       for (const canonical of candidates) {
@@ -1389,7 +1535,7 @@ async function editRouteFlow(
       ],
     });
     if (choice === CANCEL_SENTINEL) return "cancel";
-    if (choice === "back") return "back";
+    if (choice === BACK_SENTINEL || choice === "back") return "back";
 
     if (choice === "delete") {
       await options.onDelete?.();
@@ -1473,7 +1619,7 @@ async function customRoutesFlow(
       ],
     });
     if (choice === CANCEL_SENTINEL) return false;
-    if (choice === "back") return true;
+    if (choice === BACK_SENTINEL || choice === "back") return true;
 
     if (choice === "create") {
       renderMenuScreen(prompts, screen);
@@ -1492,7 +1638,8 @@ async function customRoutesFlow(
           return undefined;
         },
       });
-      if (nameRaw === CANCEL_SENTINEL) continue;
+      if (nameRaw === CANCEL_SENTINEL) return false;
+      if (nameRaw === BACK_SENTINEL) continue;
       const routeName = nameRaw.trim();
       setNamedRoute(state, routeName, []);
       await persistSetup();
@@ -1583,7 +1730,7 @@ async function importExportRoutesFlow(
       ],
     });
     if (choice === CANCEL_SENTINEL) return false;
-    if (choice === "back") return true;
+    if (choice === BACK_SENTINEL || choice === "back") return true;
 
     if (choice === "export") {
       renderMenuScreen(prompts, screen);
@@ -1593,7 +1740,8 @@ async function importExportRoutesFlow(
         placeholder: defaultRoutesPath(),
         validate: (value) => (value.trim().length > 0 ? undefined : "Path is required."),
       });
-      if (pathRaw === CANCEL_SENTINEL) continue;
+      if (pathRaw === CANCEL_SENTINEL) return false;
+      if (pathRaw === BACK_SENTINEL) continue;
       const path = resolveUserPath(pathRaw.trim() || defaultRoutesPath());
       try {
         await writeRoutesFile(path, routesSnapshot(state.config));
@@ -1620,7 +1768,8 @@ async function importExportRoutesFlow(
         placeholder: defaultRoutesPath(),
         validate: (value) => (value.trim().length > 0 ? undefined : "Path is required."),
       });
-      if (pathRaw === CANCEL_SENTINEL) continue;
+      if (pathRaw === CANCEL_SENTINEL) return false;
+      if (pathRaw === BACK_SENTINEL) continue;
       const path = resolveUserPath(pathRaw.trim() || defaultRoutesPath());
       try {
         const incoming = await readRoutesFile(path);
@@ -1687,7 +1836,7 @@ async function configureRoutingFlow(
       ],
     });
     if (choice === CANCEL_SENTINEL) return false;
-    if (choice === "back") return true;
+    if (choice === BACK_SENTINEL || choice === "back") return true;
 
     if (choice === "auto") {
       const result = await editAutoRouteFlow(
@@ -1800,107 +1949,118 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
     );
   };
 
-  while (true) {
-    renderMenuScreen(prompts, screen);
-    const allProviders = effectiveProviders(state);
-    const currentModels = mergeEffectiveModels(baseModels, state);
-    const availableModels = usableModels(state, currentModels);
-    const enabledProviderCount = allProviders.filter(
-      (provider) => !state.config.disabled_providers.includes(provider.id),
-    ).length;
-    const enabledModelCount = activeEnabledModels(state, availableModels).length;
+  return withoutClackEscapeAlias(async () => {
+    while (true) {
+      renderMenuScreen(prompts, screen);
+      const allProviders = effectiveProviders(state);
+      const currentModels = mergeEffectiveModels(baseModels, state);
+      const availableModels = usableModels(state, currentModels);
+      const enabledProviderCount = allProviders.filter(
+        (provider) => !state.config.disabled_providers.includes(provider.id),
+      ).length;
+      const enabledModelCount = activeEnabledModels(state, availableModels).length;
 
-    const choice = await prompts.select<
-      "providers" | "models" | "routing" | "compression" | "exit"
-    >({
-      message: "Select configuration section",
-      options: [
-        {
-          value: "providers",
-          label: "Configure providers",
-          hint: `${enabledProviderCount}/${allProviders.length} enabled`,
-        },
-        {
-          value: "models",
-          label: "Configure models",
-          hint: `${enabledModelCount} enabled`,
-        },
-        {
-          value: "routing",
-          label: "Configure routing",
-        },
-        {
-          value: "compression",
-          label: "Compression: not implemented",
-          hint: "unavailable",
-        },
-        {
-          value: "exit",
-          label: "Exit",
-        },
-      ],
-    });
-
-    if (prompts.isCancel(choice)) {
-      closeOutro();
-      return { saved: anySaved, cancelled: true };
-    }
-
-    if (choice === "providers") {
-      const ok = await configureProvidersFlow(state, prompts, screen, fetchModelsFn, persistSetup);
-      if (!ok) {
-        closeOutro();
-        return { saved: anySaved, cancelled: true };
-      }
-      continue;
-    }
-
-    if (choice === "models") {
-      const ok = await configureModelsFlow(
-        state,
-        availableModels,
-        screen,
-        modelPicker,
-        persistSetup,
-        currentModels.length > availableModels.length,
-      );
-      if (!ok) {
-        closeOutro();
-        return { saved: anySaved, cancelled: true };
-      }
-      continue;
-    }
-
-    if (choice === "routing") {
-      const ok = await configureRoutingFlow(
-        state,
-        availableModels,
-        prompts,
-        screen,
-        orderPicker,
-        persistSetup,
-      );
-      if (!ok) {
-        closeOutro();
-        return { saved: anySaved, cancelled: true };
-      }
-      continue;
-    }
-
-    if (choice === "compression") {
-      pushNotice(screen, {
-        kind: "note",
-        message: "Compression is not implemented yet. No compression setting was changed.",
-        title: "Compression",
+      const choice = await prompts.select<
+        "providers" | "models" | "routing" | "compression" | "exit"
+      >({
+        message: "Select configuration section",
+        options: [
+          {
+            value: "providers",
+            label: "Configure providers",
+            hint: `${enabledProviderCount}/${allProviders.length} enabled`,
+          },
+          {
+            value: "models",
+            label: "Configure models",
+            hint: `${enabledModelCount} enabled`,
+          },
+          {
+            value: "routing",
+            label: "Configure routing",
+          },
+          {
+            value: "compression",
+            label: "Compression: not implemented",
+            hint: "unavailable",
+          },
+          {
+            value: "exit",
+            label: "Exit",
+          },
+        ],
       });
-      continue;
-    }
 
-    if (choice === "exit") {
-      closeOutro();
-      return { saved: anySaved, cancelled: false };
+      if (prompts.isCancel(choice)) {
+        closeOutro();
+        return { saved: anySaved, cancelled: true };
+      }
+      if (prompts.isBack?.(choice)) {
+        continue;
+      }
+
+      if (choice === "providers") {
+        const ok = await configureProvidersFlow(
+          state,
+          prompts,
+          screen,
+          fetchModelsFn,
+          persistSetup,
+        );
+        if (!ok) {
+          closeOutro();
+          return { saved: anySaved, cancelled: true };
+        }
+        continue;
+      }
+
+      if (choice === "models") {
+        const ok = await configureModelsFlow(
+          state,
+          availableModels,
+          screen,
+          modelPicker,
+          persistSetup,
+          currentModels.length > availableModels.length,
+        );
+        if (!ok) {
+          closeOutro();
+          return { saved: anySaved, cancelled: true };
+        }
+        continue;
+      }
+
+      if (choice === "routing") {
+        const ok = await configureRoutingFlow(
+          state,
+          availableModels,
+          prompts,
+          screen,
+          orderPicker,
+          persistSetup,
+        );
+        if (!ok) {
+          closeOutro();
+          return { saved: anySaved, cancelled: true };
+        }
+        continue;
+      }
+
+      if (choice === "compression") {
+        pushNotice(screen, {
+          kind: "note",
+          message: "Compression is not implemented yet. No compression setting was changed.",
+          title: "Compression",
+        });
+        continue;
+      }
+
+      if (choice === "exit") {
+        closeOutro();
+        return { saved: anySaved, cancelled: false };
+      }
     }
-  }
+  });
 }
 
 export function setupCommand(): Command {
