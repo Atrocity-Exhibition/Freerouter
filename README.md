@@ -1,105 +1,46 @@
 # FreeRouter
 
-FreeRouter is a local CLI and OpenAI-compatible gateway for using free models from configured providers. It exposes a single endpoint at `http://127.0.0.1:8787/v1` and can route requests across models, with fallback before streaming begins.
+## Description
 
-## Features
+FreeRouter is a local CLI and OpenAI-compatible gateway for using free models from configured providers. It listens at `http://127.0.0.1:8787/v1` by default and can route requests across models, with fallback before streaming begins.
 
-- OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` endpoints, including streaming.
-- Automatic routing through `free/auto` and named routes exposed as `freerouter/<name>`.
-- Ten routing strategies: `priority`, `fill-first`, `auto`, `context-optimized`, `least-used`, `lkgp`, `p2c`, `round-robin`, `random`, and `strict-random`.
-- Interactive setup for providers, models, routes, priorities, and strategies.
-- Provider registry based on YAML; user provider definitions can override shipped definitions.
-- Provider keys stored in the OS keychain when available, or in a local file with restricted permissions.
-- Metadata-only request logs; prompts and responses are not logged by FreeRouter.
+The gateway is local-only: it is not a hosted or multi-user service. Embeddings and prompt/response compression are not implemented.
 
-Embeddings and prompt/response compression are not implemented.
+## Installation / Getting started
 
-## Requirements
+Requirements: Node.js 24 or newer, plus `curl`, `tar`, and `npm` (included with Node.js).
 
-- Node.js 24 or newer
-- pnpm
-
-## Get started
-
-Clone the repository and build the CLI:
+Install FreeRouter `v1.0.0` from GitHub with one command:
 
 ```bash
-git clone <repository-url>
-cd FreeRouter
-pnpm install
-pnpm build
+curl -fsSL https://raw.githubusercontent.com/Atrocity-Exhibition/Freerouter/main/install.sh | bash
 ```
 
-Run the interactive setup wizard:
+The installer builds FreeRouter and installs the `freerouter` command under `~/.local/bin`. It adds that directory to the startup file for Bash, Zsh, or Fish when needed. Open a new terminal after installation. For other shells, add `~/.local/bin` to your `PATH`.
+
+Run the setup wizard:
 
 ```bash
-node dist/cli.js setup
+freerouter setup
 ```
 
-Configure at least one provider key when prompted. Then start the gateway:
+Configure at least one provider key, then start the gateway:
 
 ```bash
-node dist/cli.js start
+freerouter start
 ```
 
-The gateway listens on `127.0.0.1:8787` by default. In another terminal, print the OpenAI client settings:
+In another terminal, print OpenAI-compatible client settings:
 
 ```bash
-node dist/cli.js env
+freerouter env
 ```
 
-Use the printed `OPENAI_BASE_URL` and `OPENAI_API_KEY` with an OpenAI-compatible client. The gateway token is required for all endpoints except `/health`.
+Use the printed `OPENAI_BASE_URL` and `OPENAI_API_KEY` in your OpenAI-compatible client. All endpoints except `/health` require the gateway token.
 
-For development, run CLI commands from source with `pnpm dev <command>` (do not insert `--`):
+## User commands
 
-```bash
-pnpm dev setup
-pnpm dev start
-```
-
-## Providers and keys
-
-FreeRouter ships provider definitions for:
-
-| Provider | Notes |
-| --- | --- |
-| Agnes | Flash models |
-| APInex | Requires a one-time account top-up of at least $5 to unlock its advertised free daily tokens. |
-| Bazaarlink | Free models use the `:free` suffix. |
-| BlazeAPI | Free tier has daily token and request-rate limits; email verification is required. |
-| Electron Hub | Free tier uses daily Neutrinos, which reset at 21:00 UTC. |
-| Google Gemini | OpenAI-compatible endpoint; Google's free tier may log prompts and responses and use them for training. |
-| Groq | Free tier has request-rate and daily limits. |
-| Inferbase | Free plan has daily request and token-usage limits. |
-| Mistral AI | Experimentation tier is rate limited. |
-| NVIDIA NIM | Signup includes trial credits. |
-| OpenRouter | Free models have a request-rate limit. |
-| Z.ai | Includes the free `glm-4-flash` model. |
-| UnoRouter | Free models use the `:free` suffix. |
-
-Provider availability, pricing, and limits can change; check each provider's current terms before use. Some providers' “free” access is conditional or limited.
-
-Manage keys with the CLI:
-
-```bash
-freerouter key set <provider>
-freerouter key list
-freerouter key rm <provider>
-```
-
-Keys are read from a provider's configured environment variable first, then from the OS keychain or `~/.freerouter/keys.json`. The file backend is plaintext (mode `0600`); it is not encrypted. Set `FREEROUTER_KEY_STORE=file` to force file storage.
-
-## Routing
-
-- `provider/model` selects one model explicitly. Explicit requests do not fall back to another model.
-- `free/auto` tries active, enabled cached models, using the configured priority list first and then other eligible models.
-- `freerouter/<name>` uses the ordered models in a custom named route.
-
-Aliases can fall back across candidates only before the first streamed response byte. Once streaming starts, FreeRouter cannot safely switch models. `freerouter use <provider/model>` makes that model first in the `free/auto` priority list. Models/providers can be disabled globally; models can also be excluded from `free/auto` only.
-
-Routing strategy is configurable separately for `free/auto` and each named route. Strategies that use request history read locally recorded usage metrics. Configure routes with `freerouter setup`; routes can also be imported or exported as JSON under `~/.freerouter/routes.json` by default.
-
-## CLI reference
+Run `freerouter <command> --help` for command-specific options.
 
 | Command | Description |
 | --- | --- |
@@ -116,26 +57,65 @@ Routing strategy is configurable separately for `free/auto` and each named route
 | `freerouter chain set\|show\|clear` | Manage the `free/auto` priority list. |
 | `freerouter status` | Show gateway, routing, cooldown, and usage status. |
 | `freerouter token rotate [--json]` | Generate a new gateway token. |
-| `freerouter key set\|rm\|list` | Manage provider API keys. |
+| `freerouter key set <provider>` | Store a provider API key. |
+| `freerouter key list [--json]` | List provider key status. |
+| `freerouter key rm <provider>` | Remove a provider API key. |
 
-Use `freerouter <command> --help` for command-specific options.
+## Features
 
-## Security and privacy
+- OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions`, including streaming.
+- `free/auto` routing across active, enabled cached models and named routes exposed as `freerouter/<name>`.
+- Ten routing strategies: `priority`, `fill-first`, `auto`, `context-optimized`, `least-used`, `lkgp`, `p2c`, `round-robin`, `random`, and `strict-random`.
+- Interactive model selection, route ordering, route import/export, provider setup, and key management.
+- Provider registry based on YAML; user definitions can override shipped providers.
+- Local OS-keychain storage when available; otherwise a plaintext key file with mode `0600`.
+- Metadata-only request logs. FreeRouter does not log prompts or responses.
+- Default bind is `127.0.0.1`; the gateway token remains required when binding to `0.0.0.0`.
+- No telemetry. Requests are sent only to configured provider endpoints.
 
-- The gateway binds to `127.0.0.1` by default. Binding to `0.0.0.0` emits a warning; the gateway token remains required.
-- No telemetry is sent. Provider requests go to configured provider endpoints.
-- Provider keys are never written to config or logs. Keys are masked in listings.
-- Request logs contain metadata only, not prompts or responses.
-- Provider policies still apply to data sent through their services; review them before sending sensitive information.
+Explicit `provider/model` requests do not fall back to another model. Alias routes may fall back only before the first streamed response byte. Provider policies still apply to data sent through their services; review them before sending sensitive information.
 
-All FreeRouter state is stored under `~/.freerouter/` by default. Set `FREEROUTER_HOME` to use another directory.
+## Providers
+
+FreeRouter ships definitions for these providers:
+
+| Provider | Notes |
+| --- | --- |
+| Agnes | Flash models. |
+| APInex | Requires a one-time top-up of at least $5 to unlock advertised free daily tokens. |
+| Bazaarlink | Free models use the `:free` suffix. |
+| BlazeAPI | Free tier has daily token and request-rate limits; email verification is required. |
+| Electron Hub | Free tier uses daily Neutrinos, which reset at 21:00 UTC. |
+| Google Gemini | Free-tier prompts/responses may be logged and used for training by Google. |
+| Groq | Free tier has request-rate and daily limits. |
+| Inferbase | Free plan has daily request and token-usage limits. |
+| Mistral AI | Experimentation tier is rate limited. |
+| NVIDIA NIM | Signup includes trial credits. |
+| OpenRouter | Free models have a request-rate limit. |
+| UnoRouter | Free models use the `:free` suffix. |
+| Z.ai | Includes the free `glm-4-flash` model. |
+
+Availability, pricing, and limits can change; check each provider's current terms. Some providers' free access is conditional or limited.
+
+Provider keys can be set from an environment variable or stored with the CLI:
+
+```bash
+freerouter key set <provider>
+freerouter key list
+```
+
+Keys are read from the provider's configured environment variable first, then from the OS keychain or `~/.freerouter/keys.json`. The file backend is plaintext and is not encrypted. Set `FREEROUTER_KEY_STORE=file` to force it.
 
 ## Development
 
+Requirements: Node.js 24 or newer and pnpm.
+
 ```bash
+git clone https://github.com/Atrocity-Exhibition/Freerouter.git
+cd Freerouter
 pnpm install
 pnpm check   # Biome, TypeScript, and tests
 pnpm build   # dist/cli.js
 ```
 
-Automated tests use fixtures and local mock providers; they do not call real provider APIs.
+Run the CLI from source with `pnpm dev <command>` (do not insert `--`), for example `pnpm dev setup`. Automated tests use fixtures and local mock providers; they do not call real provider APIs.

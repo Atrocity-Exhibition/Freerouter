@@ -13,3 +13,4 @@ routes.json
 *.tsbuildinfo
 .DS_Store
 Thumbs.db
+docs/
