@@ -45,8 +45,16 @@ printf 'Installing dependencies and building FreeRouter...\n'
 	npm run build
 )
 
+printf 'Packaging FreeRouter for installation...\n'
+(
+	cd "$TEMP_DIR/source"
+	npm pack --pack-destination "$TEMP_DIR" --silent
+)
+PACKAGE_ARCHIVE="$TEMP_DIR"/freerouter-*.tgz
+[[ -f "$PACKAGE_ARCHIVE" ]] || fail "Could not create the FreeRouter package archive."
+
 printf 'Installing the freerouter command under %s...\n' "$INSTALL_PREFIX"
-npm install --global --prefix "$INSTALL_PREFIX" --no-audit --no-fund "$TEMP_DIR/source" ||
+npm install --global --prefix "$INSTALL_PREFIX" --no-audit --no-fund "$PACKAGE_ARCHIVE" ||
 	fail "Could not install FreeRouter under $INSTALL_PREFIX."
 
 if [[ ":$PATH:" != *":$INSTALL_BIN:"* ]]; then
