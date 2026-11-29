@@ -32,6 +32,7 @@ function createScriptedPrompts(steps: Array<unknown>): {
   warnings: string[];
   errors: string[];
   outros: string[];
+  progressEvents: string[];
   selectOptionSnapshots: Array<{ message: string; options: SelectOption<unknown>[] }>;
 } {
   let index = 0;
@@ -46,6 +47,7 @@ function createScriptedPrompts(steps: Array<unknown>): {
   const warnings: string[] = [];
   const errors: string[] = [];
   const outros: string[] = [];
+  const progressEvents: string[] = [];
   const selectOptionSnapshots: Array<{ message: string; options: SelectOption<unknown>[] }> = [];
 
   const prompts: SetupPrompts = {
@@ -91,11 +93,22 @@ function createScriptedPrompts(steps: Array<unknown>): {
       return value as never;
     },
     confirm: async () => next() as never,
+    progress: () => ({
+      start: (message) => {
+        if (message) progressEvents.push(`start:${message}`);
+      },
+      advance: (step, message) => {
+        progressEvents.push(`advance:${step ?? 1}:${message ?? ""}`);
+      },
+      stop: (message) => {
+        if (message) progressEvents.push(`stop:${message}`);
+      },
+    }),
     isCancel: (value) => value === CANCEL,
     isBack: (value) => value === BACK,
   };
 
-  return { prompts, notes, warnings, errors, outros, selectOptionSnapshots };
+  return { prompts, notes, warnings, errors, outros, progressEvents, selectOptionSnapshots };
 }
 
 function createScriptedModelPicker(result: ModelPickerResult): {
@@ -1118,7 +1131,7 @@ describe("freerouter setup command", () => {
       });
     });
 
-    const { prompts, notes } = createScriptedPrompts([
+    const { prompts, notes, progressEvents } = createScriptedPrompts([
       "routing",
       "auto",
       "update",
@@ -1129,6 +1142,12 @@ describe("freerouter setup command", () => {
     ]);
     const result = await runSetupSession({ isTty: true, prompts });
     expect(result).toEqual({ saved: true, cancelled: false });
+    expect(progressEvents).toEqual([
+      "start:Testing 2 model(s) (this may take a while)... (0/2)",
+      "advance:1:Testing 2 model(s) (1/2) — alpha/m1:free: ok",
+      "advance:1:Testing 2 model(s) (2/2) — alpha/m2:free: fail",
+      "stop:Tested 2 model(s): 1 passed, 1 failed.",
+    ]);
     expect(notes.some((n) => n.includes("PASS  alpha/m1:free"))).toBe(true);
     expect(notes.some((n) => n.includes("FAIL  alpha/m2:free"))).toBe(true);
     expect(notes.some((n) => n.includes("Disabled 1 non-working model(s) in free/auto."))).toBe(
@@ -1137,6 +1156,65 @@ describe("freerouter setup command", () => {
 
     const saved = await loadConfig();
     expect(saved.auto_disabled).toEqual(["alpha/m2:free"]);
+  });
+
+  it("tests custom route models on Update with live progress and removes failing ones", async () => {
+    await writeConfig({
+      ...createDefaultConfig(),
+      routes: { coding: ["alpha/m1:free", "alpha/m2:free"] },
+    });
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    });
+    await setStoredKey("alpha", "sk-alpha");
+
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "alpha",
+      [
+        { id: "m1:free", contextLength: 8192, supportsTools: true },
+        { id: "m2:free", contextLength: 8192, supportsTools: true },
+      ],
+      "2026-11-27T00:00:00Z",
+    );
+    db.close();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      const content = body.model === "m1:free" ? "2" : "oops";
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const { prompts, progressEvents } = createScriptedPrompts([
+      "routing",
+      "custom",
+      "route:coding",
+      "update",
+      ["alpha/m2:free"],
+      "back",
+      "back",
+      "back",
+      "exit",
+    ]);
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: true, cancelled: false });
+    expect(progressEvents).toEqual([
+      "start:Testing 2 model(s) (this may take a while)... (0/2)",
+      "advance:1:Testing 2 model(s) (1/2) — alpha/m1:free: ok",
+      "advance:1:Testing 2 model(s) (2/2) — alpha/m2:free: fail",
+      "stop:Tested 2 model(s): 1 passed, 1 failed.",
+    ]);
+    expect((await loadConfig()).routes.coding).toEqual(["alpha/m1:free"]);
   });
 
   it("configures routing strategies per route for free/auto and custom routes", async () => {

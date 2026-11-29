@@ -97,8 +97,15 @@ export interface SetupPrompts {
     validate?: (value: string) => string | undefined;
   }): Promise<string | symbol>;
   confirm(options: { message: string; initialValue?: boolean }): Promise<boolean | symbol>;
+  progress?(options: { max: number }): SetupProgress;
   isCancel(value: unknown): boolean;
   isBack?(value: unknown): boolean;
+}
+
+export interface SetupProgress {
+  start(message?: string): void;
+  advance(step?: number, message?: string): void;
+  stop(message?: string): void;
 }
 
 export type FetchModelsFn = (options: {
@@ -331,6 +338,7 @@ function createClackPrompts(): SetupPrompts {
           signal,
         }),
       ),
+    progress: (options) => clack.progress({ max: options.max, size: 24 }),
     isCancel: (value) => clack.isCancel(value),
     isBack: (value) => value === BACK_SENTINEL,
   };
@@ -1133,6 +1141,43 @@ function routeHint(list: string[]): string {
   return list.length > 0 ? list.join(" -> ") : "empty";
 }
 
+async function runRouteUpdateTests(
+  list: string[],
+  state: SetupState,
+  prompts: SetupPrompts,
+): Promise<ModelPickerTestResult[]> {
+  const progress = prompts.progress?.({ max: list.length });
+  if (progress) {
+    progress.start(`Testing ${list.length} model(s) (this may take a while)... (0/${list.length})`);
+  } else {
+    prompts.note(
+      `Testing ${list.length} model(s) with: ${MODEL_TEST_PROMPT}\nThis makes one real request per model.`,
+      "Update",
+    );
+  }
+
+  let results: ModelPickerTestResult[];
+  try {
+    results = await testSetupModels(list, state, {
+      onProgress: (completed, total, latest) => {
+        progress?.advance(
+          1,
+          `Testing ${total} model(s) (${completed}/${total}) — ${latest.model}: ${latest.ok ? "ok" : "fail"}`,
+        );
+      },
+    });
+  } catch (error) {
+    progress?.stop(`Testing failed: ${errorMessage(error)}`);
+    throw error;
+  }
+
+  const passed = results.filter((result) => result.ok).length;
+  progress?.stop(
+    `Tested ${results.length} model(s): ${passed} passed, ${results.length - passed} failed.`,
+  );
+  return results;
+}
+
 async function updateRouteModelsFlow(
   list: string[],
   state: SetupState,
@@ -1150,11 +1195,7 @@ async function updateRouteModelsFlow(
   }
 
   renderMenuScreen(prompts, screen);
-  prompts.note(
-    `Testing ${list.length} model(s) with: ${MODEL_TEST_PROMPT}\nThis makes one real request per model.`,
-    "Update",
-  );
-  const results = await testSetupModels(list, state);
+  const results = await runRouteUpdateTests(list, state, prompts);
   const passed = results.filter((result) => result.ok).length;
   prompts.note(
     results
@@ -1277,11 +1318,7 @@ async function updateAutoRouteModelsFlow(
   }
 
   renderMenuScreen(prompts, screen);
-  prompts.note(
-    `Testing ${list.length} model(s) with: ${MODEL_TEST_PROMPT}\nThis makes one real request per model.`,
-    "Update",
-  );
-  const results = await testSetupModels(list, state);
+  const results = await runRouteUpdateTests(list, state, prompts);
   const passed = results.filter((result) => result.ok).length;
   prompts.note(
     results
