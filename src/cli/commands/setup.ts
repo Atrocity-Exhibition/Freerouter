@@ -1291,10 +1291,11 @@ export async function testSetupModels(
         if ((response.status === 401 || response.status === 403) && multiModel) {
           authFailedProviders.set(providerId, response.status);
         }
+        const detail = text.replace(/\s+/g, " ").trim();
         const entry: ModelPickerTestResult = {
           model: canonical,
           ok: false,
-          message: `HTTP ${response.status}: ${truncateText(text, 120)}`,
+          message: detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`,
           latencyMs,
         };
         results.push(entry);
@@ -1304,12 +1305,13 @@ export async function testSetupModels(
 
       const reply = extractChatReply(text).trim();
       const ok = /\b2\b/.test(reply);
+      const cleanReply = reply.replace(/\s+/g, " ").trim();
       const entry: ModelPickerTestResult = {
         model: canonical,
         ok,
         message: ok
           ? `ok (${latencyMs}ms): ${truncateText(reply, 80)}`
-          : `expected 2, got: ${truncateText(reply, 80)}`,
+          : `expected 2, got: ${cleanReply}`,
         latencyMs,
       };
       results.push(entry);

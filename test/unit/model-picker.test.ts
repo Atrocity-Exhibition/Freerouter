@@ -420,6 +420,45 @@ describe("testSetupModels", () => {
     expect(falsePositiveCheck[0]?.message).toContain("expected 2");
   });
 
+  it("preserves full HTTP error bodies and unexpected replies without truncation", async () => {
+    const longDetail =
+      '{"detail":"This model is outside the free plan\'s price band ($2.00 per 1M output tokens at the provider). You can still use it by adding payment credentials or picking another free model under the threshold."}';
+    const longReply = `${"x".repeat(120)} not two`;
+    let mode: "http-error" | "bad-reply" = "http-error";
+
+    server = await startMockServer((_req, res) => {
+      if (mode === "http-error") {
+        res.writeHead(402, { "content-type": "application/json" });
+        res.end(`{\n  "detail": ${JSON.stringify(JSON.parse(longDetail).detail)}\n}`);
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: longReply } }] }));
+    });
+
+    const provider: Provider = {
+      id: "inferbase",
+      name: "Inferbase",
+      base_url: server.url,
+      api_style: "openai",
+      auth: { type: "none" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    };
+    const state = createSetupState({ config: createDefaultConfig(), providers: [provider] });
+
+    const errorResult = await testSetupModels(["inferbase/deepseek-r1-0528"], state);
+    expect(errorResult[0]?.ok).toBe(false);
+    expect(errorResult[0]?.message).toBe(
+      `HTTP 402: { "detail": ${JSON.stringify(JSON.parse(longDetail).detail)} }`,
+    );
+
+    mode = "bad-reply";
+    const replyResult = await testSetupModels(["inferbase/deepseek-r1-0528"], state);
+    expect(replyResult[0]?.ok).toBe(false);
+    expect(replyResult[0]?.message).toBe(`expected 2, got: ${longReply}`);
+  });
+
   it("tests providers that do not require an API key", async () => {
     server = await startMockServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });

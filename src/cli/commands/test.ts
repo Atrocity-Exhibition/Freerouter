@@ -5,7 +5,7 @@ import { resolveModel } from "../../gateway/resolve";
 import { resolveProviderKeys } from "../../keys/store";
 import { loadProviders } from "../../registry/load";
 import { openDatabase } from "../../store/db";
-import { extractChatReply, truncateText } from "../../util/chat-reply";
+import { extractChatReply } from "../../util/chat-reply";
 import { errorMessage, FreerouterError, MissingKeyError } from "../../util/errors";
 
 interface TestOptions {
@@ -66,8 +66,11 @@ export function testCommand(): Command {
       const latency = Date.now() - started;
       const text = await response.text();
       if (!response.ok) {
+        const detail = text.trim();
         throw new FreerouterError(
-          `Provider returned HTTP ${response.status}: ${truncateText(text, 300)}`,
+          detail
+            ? `Provider returned HTTP ${response.status}: ${detail}`
+            : `Provider returned HTTP ${response.status}`,
         );
       }
 

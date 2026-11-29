@@ -10,7 +10,7 @@ The gateway is local-only: it is not a hosted or multi-user service. Embeddings 
 
 Requirements: Node.js 24 or newer, plus `curl`, `tar`, and `npm` (included with Node.js).
 
-Install FreeRouter `v1.3.0` from GitHub with one command:
+Install FreeRouter `v1.3.1` from GitHub with one command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Atrocity-Exhibition/Freerouter/main/install.sh | bash
