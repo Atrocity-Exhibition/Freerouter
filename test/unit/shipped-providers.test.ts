@@ -68,5 +68,13 @@ describe("shipped providers", () => {
       type: "suffix",
       value: ":free",
     });
+
+    for (const provider of providers) {
+      expect(provider.description).toBeTruthy();
+    }
+    expect(providers.find((p) => p.id === "apinex")?.caveats?.[0]).toContain("$5");
+    expect(providers.find((p) => p.id === "electronhub")?.limits?.tight_daily_quota).toBe(true);
+    expect(providers.find((p) => p.id === "inferbase")?.limits?.tight_daily_quota).toBe(true);
+    expect(providers.find((p) => p.id === "gemini")?.caveats?.[0]).toContain("training");
   });
 });

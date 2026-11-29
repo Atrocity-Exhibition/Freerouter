@@ -18,5 +18,8 @@ free_rule:
     - pixtral-12b
 key_env: MISTRAL_API_KEY
 signup_url: https://console.mistral.ai
+description: Mistral AI experimentation tier for open models.
 limits:
+  requests_per_second: 1
   requests_per_minute: 60
+  note: Experimentation tier allows 1 request/second on open models

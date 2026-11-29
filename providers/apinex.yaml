@@ -8,3 +8,9 @@ models_endpoint: /models
 free_rule: { type: prefix, value: "free/" }
 key_env: APINEX_API_KEY
 signup_url: https://apinex.bond/register
+description: APInex OpenAI-compatible gateway exposing `free/` models.
+limits:
+  tokens_per_day: 25000000
+  note: 25M free tokens/day after a one-time $5+ top-up
+caveats:
+  - Model discovery works on a fresh account, but chat requests fail until the account makes a one-time top-up of $5 or more.

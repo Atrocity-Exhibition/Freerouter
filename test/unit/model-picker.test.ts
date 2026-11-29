@@ -314,6 +314,60 @@ describe("runModelPicker", () => {
     await sendKeys(input, ["x", "q"]);
     await rejection;
   });
+
+  it("tests filtered models with u, excludes skipped/rate-limited results from disable-failed, and handles tight-quota prompt", async () => {
+    const { input, output, chunks } = createTestStreams();
+    const testedBatches: string[][] = [];
+
+    const pickerPromise = runModelPicker({
+      models: ["alpha/a:free", "alpha/b:free", "tight/c:free"],
+      disabled: [],
+      tightQuotaProviders: new Set(["tight"]),
+      onTest: async (models) => {
+        testedBatches.push(models);
+        return models.map((model) => {
+          if (model === "alpha/a:free") {
+            return { model, ok: true, message: "ok" };
+          }
+          if (model === "alpha/b:free") {
+            return { model, ok: false, skipped: true, message: "HTTP 429 rate-limited (skipped)" };
+          }
+          return { model, ok: false, message: "HTTP 500" };
+        });
+      },
+      input,
+      output,
+      color: false,
+    });
+
+    await sendKeys(input, [
+      "s",
+      "a",
+      "l",
+      "p",
+      "h",
+      "a",
+      "\r", // filter to alpha/*
+      "u", // tests only filtered alpha/a:free and alpha/b:free (no tight quota present)
+      "f", // press f: alpha/b:free was skipped, so nothing should be disabled
+      "s", // re-enter search mode
+      { key: "\x1b", waitMs: 550 }, // clear search filter so all 3 models are shown
+      "u", // prompts about tight quota provider
+      "n", // exclude tight/c:free -> tests alpha/* only
+      "q",
+    ]);
+
+    const result = await pickerPromise;
+    expect(result).toEqual({ cancelled: false, disabled: [] });
+    expect(testedBatches).toEqual([
+      ["alpha/a:free", "alpha/b:free"],
+      ["alpha/a:free", "alpha/b:free"],
+    ]);
+    const rendered = chunks.join("");
+    expect(rendered).toContain("[skip]");
+    expect(rendered).toContain("1 passed, 0 failed, 1 skipped");
+    expect(rendered).toContain("Include tight daily-quota provider(s) (tight)? (y/n)");
+  });
 });
 
 describe("testSetupModels", () => {
@@ -385,5 +439,85 @@ describe("testSetupModels", () => {
     await expect(testSetupModels(["public/chat:free"], state)).resolves.toMatchObject([
       { model: "public/chat:free", ok: true },
     ]);
+  });
+
+  it("interleaves across providers, paces by RPM, and skips remaining provider models on 429/401", async () => {
+    const order: string[] = [];
+    server = await startMockServer((_req, res) => {
+      const body = JSON.parse(server?.requests.at(-1)?.body ?? "{}") as { model: string };
+      order.push(body.model);
+      if (body.model === "g1") {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "rate limit" }));
+        return;
+      }
+      if (body.model === "b1") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "2" } }] }));
+    });
+
+    const alpha: Provider = {
+      id: "alpha",
+      name: "Alpha",
+      base_url: server.url,
+      api_style: "openai",
+      auth: { type: "none" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+      limits: { requests_per_minute: 30 },
+    };
+    const beta: Provider = {
+      id: "beta",
+      name: "Beta",
+      base_url: server.url,
+      api_style: "openai",
+      auth: { type: "none" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    };
+    const gamma: Provider = {
+      id: "gamma",
+      name: "Gamma",
+      base_url: server.url,
+      api_style: "openai",
+      auth: { type: "none" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+    };
+
+    const state = createSetupState({
+      config: createDefaultConfig(),
+      providers: [alpha, beta, gamma],
+    });
+    const sleeps: number[] = [];
+
+    const results = await testSetupModels(
+      ["alpha/a1", "alpha/a2", "beta/b1", "beta/b2", "gamma/g1", "gamma/g2"],
+      state,
+      {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
+    );
+
+    // Interleaved first pass hits alpha/a1, beta/b1, gamma/g1 before alpha/a2.
+    expect(order.slice(0, 3)).toEqual(["a1", "b1", "g1"]);
+    // beta/b2 and gamma/g2 were skipped without hitting upstream after 401/429.
+    expect(order).toEqual(["a1", "b1", "g1", "a2"]);
+    expect(sleeps.length).toBeGreaterThanOrEqual(1);
+
+    const byModel = new Map(results.map((entry) => [entry.model, entry]));
+    expect(byModel.get("alpha/a1")?.ok).toBe(true);
+    expect(byModel.get("alpha/a2")?.ok).toBe(true);
+    expect(byModel.get("beta/b1")).toMatchObject({ ok: false });
+    expect(byModel.get("beta/b1")?.skipped).toBeUndefined();
+    expect(byModel.get("beta/b2")).toMatchObject({ ok: false, skipped: true });
+    expect(byModel.get("gamma/g1")).toMatchObject({ ok: false, skipped: true });
+    expect(byModel.get("gamma/g2")).toMatchObject({ ok: false, skipped: true });
   });
 });

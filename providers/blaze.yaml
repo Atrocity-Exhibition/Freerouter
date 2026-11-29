@@ -9,5 +9,9 @@ models_endpoint: /models
 free_rule: { type: prefix, value: "free/" }
 key_env: BLAZE_API_KEY
 signup_url: https://blazeapi.org/signup
+description: BlazeAPI free tier (`free/` prefix) with daily token allowance.
 limits:
   requests_per_minute: 10
+  tokens_per_day: 450000
+caveats:
+  - Email verification required upon signup; no credit card required.

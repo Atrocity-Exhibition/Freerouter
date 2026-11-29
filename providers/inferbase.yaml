@@ -22,5 +22,10 @@ free_rule:
     - qwen3-5-27b
 key_env: INFERBASE_API_KEY
 signup_url: https://inferbase.ai
+description: Inferbase Free Plan for managed models up to $2.00/1M output tokens.
 limits:
   requests_per_day: 100
+  tight_daily_quota: true
+  note: 100 managed requests/day and $0.50/day token allowance
+caveats:
+  - Free plan ($0/mo, no credit card required) is capped at 100 managed requests/day and $0.50/day of token usage.

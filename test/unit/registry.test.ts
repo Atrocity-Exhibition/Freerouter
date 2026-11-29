@@ -137,4 +137,47 @@ describe("loadProviders", () => {
     expect(warnings[0]).toContain("broken.yaml");
     expect((await readdir(userDir)).sort()).toEqual(["beta.yaml", "broken.yaml"]);
   });
+
+  it("parses optional description, extended limits, and caveats (string or list)", async () => {
+    await writeFile(
+      join(shippedDir, "alpha.yaml"),
+      `${providerYaml("alpha", "Alpha")}
+description: Free models with rate limits.
+limits:
+  requests_per_second: 1
+  requests_per_minute: 30
+  requests_per_day: 1000
+  tokens_per_day: 450000
+  note: 1 req/sec burst cap
+  tight_daily_quota: true
+caveats: Single string caveat.
+`,
+    );
+    await writeFile(
+      join(shippedDir, "beta.yaml"),
+      `${providerYaml("beta", "Beta")}
+caveats:
+  - First caveat.
+  - Second caveat.
+`,
+    );
+
+    const { providers, warnings } = await loadProviders({ shippedDir, userDir });
+    expect(warnings).toEqual([]);
+    const alpha = providers.find((p) => p.id === "alpha");
+    expect(alpha?.description).toBe("Free models with rate limits.");
+    expect(alpha?.limits).toEqual({
+      requests_per_second: 1,
+      requests_per_minute: 30,
+      requests_per_day: 1000,
+      tokens_per_day: 450000,
+      note: "1 req/sec burst cap",
+      tight_daily_quota: true,
+    });
+    expect(alpha?.caveats).toEqual(["Single string caveat."]);
+    expect(providers.find((p) => p.id === "beta")?.caveats).toEqual([
+      "First caveat.",
+      "Second caveat.",
+    ]);
+  });
 });

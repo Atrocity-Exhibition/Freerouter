@@ -11,3 +11,4 @@ free_rule:
   value: "agnes-"
 key_env: AGNES_API_KEY
 signup_url: https://agnes-ai.com
+description: Agnes AI flash models (`agnes-` prefix).

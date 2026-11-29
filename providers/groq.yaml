@@ -17,6 +17,9 @@ free_rule:
     - gemma2-9b-it
 key_env: GROQ_API_KEY
 signup_url: https://console.groq.com/keys
+description: Groq fast inference free tier on open models.
 limits:
   requests_per_minute: 30
   requests_per_day: 1000
+caveats:
+  - No credit card required.

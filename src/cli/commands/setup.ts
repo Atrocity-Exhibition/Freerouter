@@ -680,9 +680,89 @@ async function addCustomProviderFlow(
   return true;
 }
 
+function formatProviderRule(rule: FreeRule): string {
+  switch (rule.type) {
+    case "suffix":
+      return `suffix "${rule.value}"`;
+    case "prefix":
+      return `prefix "${rule.value}"`;
+    case "allowlist":
+      return `allowlist (${rule.value.length} model(s))`;
+    case "price_zero":
+      return "prompt and completion price == 0";
+  }
+}
+
+function formatProviderLimits(limits?: Provider["limits"]): string | undefined {
+  if (!limits) return undefined;
+  const parts: string[] = [];
+  if (limits.requests_per_second !== undefined) {
+    parts.push(`${limits.requests_per_second} RPS`);
+  }
+  if (limits.requests_per_minute !== undefined) {
+    parts.push(`${limits.requests_per_minute} RPM`);
+  }
+  if (limits.requests_per_day !== undefined) {
+    parts.push(`${limits.requests_per_day} RPD`);
+  }
+  if (limits.tokens_per_day !== undefined) {
+    parts.push(`${limits.tokens_per_day} tokens/day`);
+  }
+  if (limits.note) {
+    parts.push(limits.note);
+  }
+  return parts.length > 0 ? parts.join(" • ") : undefined;
+}
+
+function formatProviderHint(provider: Provider): string | undefined {
+  const parts: string[] = [];
+  if (provider.limits?.requests_per_second !== undefined) {
+    parts.push(`${provider.limits.requests_per_second} RPS`);
+  }
+  if (provider.limits?.requests_per_minute !== undefined) {
+    parts.push(`${provider.limits.requests_per_minute} RPM`);
+  }
+  if (provider.limits?.requests_per_day !== undefined) {
+    parts.push(`${provider.limits.requests_per_day} RPD`);
+  }
+  if (isTightDailyQuotaProvider(provider)) {
+    parts.push("tight quota");
+  }
+  if (provider.caveats && provider.caveats.length > 0) {
+    parts.push("caveats");
+  }
+  return parts.length > 0 ? parts.join(" • ") : undefined;
+}
+
+function formatProviderDetails(state: SetupState, provider: Provider, cachedCount: number): string {
+  const lines: string[] = [];
+  if (provider.description) {
+    lines.push(provider.description);
+  }
+  lines.push(`Free models: ${formatProviderRule(provider.free_rule)} (${cachedCount} cached)`);
+  lines.push(
+    `Key: ${provider.key_env ? `${formatKeyHint(state, provider)} (env: ${provider.key_env})` : "not required"}`,
+  );
+  if (provider.signup_url) {
+    lines.push(`Signup: ${provider.signup_url}`);
+  }
+  const limitsText = formatProviderLimits(provider.limits);
+  if (limitsText) {
+    lines.push(`Limits: ${limitsText}`);
+  }
+  if (provider.caveats && provider.caveats.length > 0) {
+    lines.push("Caveats:");
+    for (const caveat of provider.caveats) {
+      lines.push(`  - ${caveat}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 async function manageSingleProviderFlow(
   state: SetupState,
   provider: Provider,
+  getModels: () => ModelRow[],
   prompts: SetupPrompts,
   screen: SetupScreen,
   fetchModelsFn: FetchModelsFn,
@@ -699,8 +779,15 @@ async function manageSingleProviderFlow(
       });
     }
     renderMenuScreen(prompts, screen);
+    const providerModels = getModels().filter((model) => model.provider === provider.id);
+    prompts.note(
+      formatProviderDetails(state, provider, providerModels.length),
+      `${provider.id} (${provider.name})`,
+    );
 
-    const action = await prompts.select<"key" | "toggle" | "sync" | "remove" | "back">({
+    const action = await prompts.select<
+      "key" | "toggle" | "sync" | "test_models" | "remove" | "back"
+    >({
       message: `Manage provider: ${provider.id} (${provider.name})`,
       backValue: "back",
       options: [
@@ -719,6 +806,15 @@ async function manageSingleProviderFlow(
           label: "Sync models now",
           hint: "re-fetch free models with the current key",
         },
+        ...(providerModels.length > 0
+          ? [
+              {
+                value: "test_models" as const,
+                label: "Test cached models",
+                hint: `${providerModels.length} cached model(s)`,
+              },
+            ]
+          : []),
         {
           value: "remove",
           label: "Remove provider",
@@ -728,7 +824,7 @@ async function manageSingleProviderFlow(
       ],
     });
     if (prompts.isCancel(action)) return false;
-    if (action === "back") return true;
+    if (prompts.isBack?.(action) || action === "back") return true;
 
     if (action === "toggle") {
       toggleProviderDisabled(state, provider.id);
@@ -738,7 +834,7 @@ async function manageSingleProviderFlow(
 
     if (action === "sync") {
       const apiKey = setupProviderKey(state, provider);
-      if (!apiKey) {
+      if (!apiKey && provider.key_env) {
         pushNotice(screen, {
           kind: "warn",
           message: `No key available for ${provider.id}. Set a key first, then sync.`,
@@ -746,8 +842,75 @@ async function manageSingleProviderFlow(
         });
         continue;
       }
-      await autoSyncProvider(state, provider, apiKey, screen, fetchModelsFn);
+      await autoSyncProvider(state, provider, apiKey ?? "", screen, fetchModelsFn);
       await persistSetup();
+      continue;
+    }
+
+    if (action === "test_models") {
+      if (providerModels.length === 0) {
+        pushNotice(screen, {
+          kind: "note",
+          message: `No cached models found for ${provider.id}. Sync models first.`,
+          title: provider.id,
+        });
+        continue;
+      }
+      if (!isProviderUsable(state, provider.id)) {
+        pushNotice(screen, {
+          kind: "warn",
+          message: `No key available for ${provider.id}. Set a key first.`,
+          title: provider.id,
+        });
+        continue;
+      }
+      const targets = canonicalModels(providerModels);
+      const results = await runRouteUpdateTests(targets, state, prompts);
+      const passed = results.filter((result) => result.ok).length;
+      prompts.note(
+        results
+          .map(
+            (result) =>
+              `${result.ok ? "PASS" : result.skipped ? "SKIP" : "FAIL"}  ${result.model}  ${result.message}`,
+          )
+          .join("\n"),
+        `Results: ${passed}/${results.length} passed`,
+      );
+
+      const failing = results
+        .filter((result) => !result.ok && !result.skipped)
+        .map((result) => result.model);
+      if (failing.length === 0) {
+        pushNotice(screen, {
+          kind: "note",
+          message: results.some((result) => result.skipped)
+            ? "No failing models to disable (rate-limited models were skipped)."
+            : "All tested models passed.",
+          title: provider.id,
+        });
+        continue;
+      }
+
+      renderMenuScreen(prompts, screen);
+      const chosen = await prompts.multiselect<string>({
+        message: `Disable non-working models (${failing.length} failed)`,
+        options: failing.map((model) => ({ value: model, label: model })),
+        initialValues: failing,
+        required: false,
+      });
+      if (prompts.isCancel(chosen)) return false;
+      if (prompts.isBack?.(chosen) || !Array.isArray(chosen) || chosen.length === 0) {
+        continue;
+      }
+      for (const model of chosen) {
+        toggleModelDisabled(state, model, true);
+      }
+      await persistSetup();
+      pushNotice(screen, {
+        kind: "note",
+        message: `Disabled ${chosen.length} non-working model(s).`,
+        title: provider.id,
+      });
       continue;
     }
 
@@ -820,6 +983,7 @@ async function manageSingleProviderFlow(
 
 async function configureProvidersFlow(
   state: SetupState,
+  getModels: () => ModelRow[],
   prompts: SetupPrompts,
   screen: SetupScreen,
   fetchModelsFn: FetchModelsFn,
@@ -834,10 +998,14 @@ async function configureProvidersFlow(
         label: "Add custom provider",
         hint: "create a user YAML file under ~/.freerouter/providers/",
       },
-      ...providers.map((provider) => ({
-        value: `provider:${provider.id}`,
-        label: formatProviderLabel(state, provider),
-      })),
+      ...providers.map((provider) => {
+        const hint = formatProviderHint(provider);
+        return {
+          value: `provider:${provider.id}`,
+          label: formatProviderLabel(state, provider),
+          ...(hint !== undefined ? { hint } : {}),
+        };
+      }),
       { value: "back", label: "Back" },
     ];
 
@@ -862,6 +1030,7 @@ async function configureProvidersFlow(
       const ok = await manageSingleProviderFlow(
         state,
         selected,
+        getModels,
         prompts,
         screen,
         fetchModelsFn,
@@ -874,21 +1043,174 @@ async function configureProvidersFlow(
 
 export const MODEL_TEST_PROMPT = "What's 1+1? Reply with only the number.";
 
+function isTightDailyQuotaProvider(provider: Provider): boolean {
+  return Boolean(
+    provider.limits?.tight_daily_quota ||
+      (provider.limits?.requests_per_day !== undefined && provider.limits.requests_per_day <= 100),
+  );
+}
+
+function providerMinIntervalMs(provider: Provider): number {
+  const rpsInterval = provider.limits?.requests_per_second
+    ? Math.ceil(1_000 / provider.limits.requests_per_second)
+    : 0;
+  const rpmInterval = provider.limits?.requests_per_minute
+    ? Math.ceil(60_000 / provider.limits.requests_per_minute)
+    : 0;
+  return Math.max(rpsInterval, rpmInterval);
+}
+
+function parseRetryAfterSeconds(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const parsed = Number(header.trim());
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return parsed;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function testSetupModels(
   models: string[],
   state: SetupState,
   hooks?: ModelPickerTestHooks,
 ): Promise<ModelPickerTestResult[]> {
   const providers = new Map(effectiveProviders(state).map((provider) => [provider.id, provider]));
+  const sleep = hooks?.sleep ?? abortableSleep;
   const results: ModelPickerTestResult[] = [];
+  const multiModel = models.length > 1;
 
+  interface QueueEntry {
+    canonical: string;
+    modelId: string;
+  }
+  interface ProviderQueue {
+    providerId: string;
+    items: QueueEntry[];
+  }
+
+  const queuesByProvider = new Map<string, ProviderQueue>();
   for (const canonical of models) {
-    if (hooks?.signal?.aborted) {
-      break;
-    }
     const slash = canonical.indexOf("/");
     const providerId = slash > 0 ? canonical.slice(0, slash) : canonical;
     const modelId = slash > 0 ? canonical.slice(slash + 1) : "";
+    let bucket = queuesByProvider.get(providerId);
+    if (!bucket) {
+      bucket = { providerId, items: [] };
+      queuesByProvider.set(providerId, bucket);
+    }
+    bucket.items.push({ canonical, modelId });
+  }
+
+  const queues = [...queuesByProvider.values()];
+  const nextAllowedAt = new Map<string, number>();
+  const rateLimitedProviders = new Set<string>();
+  const authFailedProviders = new Map<string, number>();
+  let rrIndex = 0;
+
+  while (queues.length > 0) {
+    if (hooks?.signal?.aborted) {
+      break;
+    }
+
+    const now = Date.now();
+    let chosenIdx = -1;
+    for (let offset = 0; offset < queues.length; offset += 1) {
+      const idx = (rrIndex + offset) % queues.length;
+      const queue = queues[idx];
+      if (!queue) continue;
+      if (
+        rateLimitedProviders.has(queue.providerId) ||
+        authFailedProviders.has(queue.providerId) ||
+        (nextAllowedAt.get(queue.providerId) ?? 0) <= now
+      ) {
+        chosenIdx = idx;
+        break;
+      }
+    }
+
+    if (chosenIdx === -1) {
+      let earliestIdx = 0;
+      let earliestAt = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < queues.length; i += 1) {
+        const queue = queues[i];
+        if (!queue) continue;
+        const allowedAt = nextAllowedAt.get(queue.providerId) ?? 0;
+        if (allowedAt < earliestAt) {
+          earliestAt = allowedAt;
+          earliestIdx = i;
+        }
+      }
+      const waitMs = Math.max(0, earliestAt - now);
+      if (waitMs > 0) {
+        await sleep(waitMs, hooks?.signal);
+        if (hooks?.signal?.aborted) {
+          break;
+        }
+      }
+      chosenIdx = earliestIdx;
+    }
+
+    const queue = queues[chosenIdx];
+    const item = queue?.items.shift();
+    if (!queue || !item) {
+      queues.splice(chosenIdx, 1);
+      if (queues.length > 0) {
+        rrIndex = chosenIdx % queues.length;
+      }
+      continue;
+    }
+    if (queue.items.length === 0) {
+      queues.splice(chosenIdx, 1);
+      if (queues.length > 0) {
+        rrIndex = chosenIdx % queues.length;
+      }
+    } else {
+      rrIndex = (chosenIdx + 1) % queues.length;
+    }
+
+    const { providerId } = queue;
+    const { canonical, modelId } = item;
+
+    if (rateLimitedProviders.has(providerId)) {
+      const entry: ModelPickerTestResult = {
+        model: canonical,
+        ok: false,
+        skipped: true,
+        message: "skipped: provider rate-limited (429)",
+      };
+      results.push(entry);
+      hooks?.onProgress?.(results.length, models.length, entry);
+      continue;
+    }
+
+    const authStatus = authFailedProviders.get(providerId);
+    if (authStatus !== undefined) {
+      const entry: ModelPickerTestResult = {
+        model: canonical,
+        ok: false,
+        skipped: true,
+        message: `skipped: provider auth rejected (HTTP ${authStatus})`,
+      };
+      results.push(entry);
+      hooks?.onProgress?.(results.length, models.length, entry);
+      continue;
+    }
+
     const provider = providers.get(providerId);
     if (!provider) {
       const entry: ModelPickerTestResult = {
@@ -913,8 +1235,8 @@ export async function testSetupModels(
       continue;
     }
 
-    const started = Date.now();
-    try {
+    const minIntervalMs = providerMinIntervalMs(provider);
+    const sendAttempt = async () => {
       const { response } = await forwardChatCompletion({
         provider,
         modelId,
@@ -927,9 +1249,48 @@ export async function testSetupModels(
         timeoutMs: state.config.request_timeout_ms,
         signal: hooks?.signal,
       });
-      const latencyMs = Date.now() - started;
       const text = await response.text();
+      return { response, text };
+    };
+
+    const started = Date.now();
+    try {
+      let { response, text } = await sendAttempt();
+      if (response.status === 429) {
+        const retryAfter = parseRetryAfterSeconds(response.headers.get("retry-after"));
+        if (retryAfter !== undefined && retryAfter <= 5 && !hooks?.signal?.aborted) {
+          await sleep(retryAfter * 1_000, hooks?.signal);
+          if (hooks?.signal?.aborted) {
+            break;
+          }
+          ({ response, text } = await sendAttempt());
+        }
+      }
+      if (minIntervalMs > 0) {
+        nextAllowedAt.set(providerId, Date.now() + minIntervalMs);
+      }
+
+      const latencyMs = Date.now() - started;
+      if (response.status === 429) {
+        if (multiModel) {
+          rateLimitedProviders.add(providerId);
+        }
+        const entry: ModelPickerTestResult = {
+          model: canonical,
+          ok: false,
+          skipped: true,
+          message: "HTTP 429 rate-limited (skipped)",
+          latencyMs,
+        };
+        results.push(entry);
+        hooks?.onProgress?.(results.length, models.length, entry);
+        continue;
+      }
+
       if (!response.ok) {
+        if ((response.status === 401 || response.status === 403) && multiModel) {
+          authFailedProviders.set(providerId, response.status);
+        }
         const entry: ModelPickerTestResult = {
           model: canonical,
           ok: false,
@@ -956,6 +1317,9 @@ export async function testSetupModels(
     } catch (error) {
       if (hooks?.signal?.aborted) {
         break;
+      }
+      if (minIntervalMs > 0) {
+        nextAllowedAt.set(providerId, Date.now() + minIntervalMs);
       }
       const entry: ModelPickerTestResult = {
         model: canonical,
@@ -1001,9 +1365,16 @@ async function configureModelsFlow(
     }
   };
 
+  const tightQuotaProviders = new Set(
+    effectiveProviders(state)
+      .filter((provider) => isTightDailyQuotaProvider(provider))
+      .map((provider) => provider.id),
+  );
+
   const result = await modelPicker({
     models: pickerModels,
     disabled: state.config.disabled_models,
+    tightQuotaProviders,
     onTest: (targets, hooks) => testSetupModels(targets, state, hooks),
     onChange: applySnapshot,
   });
@@ -1160,9 +1531,10 @@ async function runRouteUpdateTests(
   try {
     results = await testSetupModels(list, state, {
       onProgress: (completed, total, latest) => {
+        const statusLabel = latest.skipped ? "skip" : latest.ok ? "ok" : "fail";
         progress?.advance(
           1,
-          `Testing ${total} model(s) (${completed}/${total}) — ${latest.model}: ${latest.ok ? "ok" : "fail"}`,
+          `Testing ${total} model(s) (${completed}/${total}) — ${latest.model}: ${statusLabel}`,
         );
       },
     });
@@ -1172,8 +1544,11 @@ async function runRouteUpdateTests(
   }
 
   const passed = results.filter((result) => result.ok).length;
+  const skipped = results.filter((result) => result.skipped).length;
   progress?.stop(
-    `Tested ${results.length} model(s): ${passed} passed, ${results.length - passed} failed.`,
+    skipped > 0
+      ? `Tested ${results.length} model(s): ${passed} passed, ${results.length - passed - skipped} failed, ${skipped} skipped.`
+      : `Tested ${results.length} model(s): ${passed} passed, ${results.length - passed} failed.`,
   );
   return results;
 }
@@ -1199,12 +1574,17 @@ async function updateRouteModelsFlow(
   const passed = results.filter((result) => result.ok).length;
   prompts.note(
     results
-      .map((result) => `${result.ok ? "PASS" : "FAIL"}  ${result.model}  ${result.message}`)
+      .map(
+        (result) =>
+          `${result.ok ? "PASS" : result.skipped ? "SKIP" : "FAIL"}  ${result.model}  ${result.message}`,
+      )
       .join("\n"),
     `Results: ${passed}/${results.length} passed`,
   );
 
-  const failing = results.filter((result) => !result.ok).map((result) => result.model);
+  const failing = results
+    .filter((result) => !result.ok && !result.skipped)
+    .map((result) => result.model);
   if (failing.length === 0) {
     pushNotice(screen, {
       kind: "note",
@@ -1322,12 +1702,17 @@ async function updateAutoRouteModelsFlow(
   const passed = results.filter((result) => result.ok).length;
   prompts.note(
     results
-      .map((result) => `${result.ok ? "PASS" : "FAIL"}  ${result.model}  ${result.message}`)
+      .map(
+        (result) =>
+          `${result.ok ? "PASS" : result.skipped ? "SKIP" : "FAIL"}  ${result.model}  ${result.message}`,
+      )
       .join("\n"),
     `Results: ${passed}/${results.length} passed`,
   );
 
-  const failing = results.filter((result) => !result.ok).map((result) => result.model);
+  const failing = results
+    .filter((result) => !result.ok && !result.skipped)
+    .map((result) => result.model);
   if (failing.length === 0) {
     pushNotice(screen, {
       kind: "note",
@@ -2039,6 +2424,7 @@ export async function runSetupSession(options: RunSetupOptions = {}): Promise<Ru
       if (choice === "providers") {
         const ok = await configureProvidersFlow(
           state,
+          () => mergeEffectiveModels(baseModels, state),
           prompts,
           screen,
           fetchModelsFn,

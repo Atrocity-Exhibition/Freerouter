@@ -16,6 +16,10 @@ free_rule:
     - gemini-1.5-pro
 key_env: GEMINI_API_KEY
 signup_url: https://aistudio.google.com
+description: Google Gemini Flash & Pro models via Google AI Studio OpenAI-compatible API.
 limits:
   requests_per_minute: 15
   requests_per_day: 1500
+  note: Flash 15 RPM / 1,500 RPD; Pro 2 RPM
+caveats:
+  - Free-tier prompts and responses may be logged and used by Google for training; no credit card required.

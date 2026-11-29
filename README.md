@@ -10,7 +10,7 @@ The gateway is local-only: it is not a hosted or multi-user service. Embeddings 
 
 Requirements: Node.js 24 or newer, plus `curl`, `tar`, and `npm` (included with Node.js).
 
-Install FreeRouter `v1.2.0` from GitHub with one command:
+Install FreeRouter `v1.3.0` from GitHub with one command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Atrocity-Exhibition/Freerouter/main/install.sh | bash
@@ -69,7 +69,7 @@ Run `freerouter <command> --help` for command-specific options.
 - OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions`, including streaming.
 - `free/auto` routing across active, enabled cached models and named routes exposed as `freerouter/<name>`.
 - Ten routing strategies: `priority`, `fill-first`, `auto`, `context-optimized`, `least-used`, `lkgp`, `p2c`, `round-robin`, `random`, and `strict-random`.
-- Interactive model selection (live model testing, test all, and disabling failed models), route ordering, route import/export, provider setup, and key management (`Esc` goes back; `Ctrl+C` quits).
+- Interactive model selection (rate-limit-aware live model testing, test all/filtered, and disabling failed models), route ordering, route import/export, provider details/caveats/limits in setup, and key management (`Esc` goes back; `Ctrl+C` quits).
 - Local token usage, latency, and TTFB tracking (`freerouter usage`, `freerouter status`), with 90-day default retention and character-based fallback estimation when providers omit token counts.
 - Provider registry based on YAML; user definitions can override shipped providers.
 - Local OS-keychain storage when available; otherwise a plaintext key file with mode `0600`.

@@ -87,7 +87,10 @@ Use `FREEROUTER_HOME=$(mktemp -d)` to isolate runs from the real
   shipped files with the same `id`.
 - Required fields: `id`, `name`, `base_url`, `api_style`, `auth`, `free_rule`.
   `auth.type` supports `bearer`, `header`, and `none` (`key_env` is optional for
-  keyless providers). Only `api_style: openai` is in scope for v1.
+  keyless providers). Optional metadata fields: `description`, `limits`
+  (`requests_per_second`, `requests_per_minute`, `requests_per_day`,
+  `tokens_per_day`, `note`, `tight_daily_quota`), `caveats`, `signup_url`, and
+  `extra_headers`. Only `api_style: openai` is in scope for v1.
 - `free_rule` types: `suffix`, `prefix`, `price_zero` (prompt and completion
   prices both `0`), `allowlist`.
 - Malformed provider YAML is skipped with a warning, never crashes the gateway.
@@ -246,10 +249,14 @@ Implemented: `init` (safe to re-run), `setup` (interactive configuration wizard)
 a TTY opens `setup`.
 
 `setup` navigates submenus back with `Esc` / `←` (staying on the main menu for
-`Esc`), and quits only on `Ctrl+C` (or `Exit`). `Configure models` opens the
-interactive model picker (`x` disable, `t` test selected/current, `u` test all
-with live progress, `f` or post-test `y/n` prompt to disable failed models, `s`
-search, `Enter`/`Esc`/`q` back).
+`Esc`), and quits only on `Ctrl+C` (or `Exit`). `Configure providers` shows
+compact rate-limit/caveat hints, renders each provider's description, free rule,
+limits, caveats, and signup details inside `Manage provider`, and lets you test
+a provider's cached models. `Configure models` opens the interactive model
+picker (`x` disable, `t` test selected/current, `u` test all or filtered models
+with provider-interleaved RPM/RPS pacing, tight-quota confirmation, and
+`429`/`401` skipping, `f` or post-test `y/n` prompt to disable failed models,
+`s` search, `Enter`/`Esc`/`q` back).
 
 `setup` → `Configure routing` edits `free/auto` and custom routes. `free/auto`
 includes all active enabled models by default (no Add option) and supports

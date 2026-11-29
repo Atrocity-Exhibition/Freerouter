@@ -9,5 +9,6 @@ models_endpoint: /models
 free_rule: { type: suffix, value: ":free" }
 key_env: OPENROUTER_API_KEY
 signup_url: https://openrouter.ai/keys
+description: OpenRouter aggregator exposing `:free` community models.
 limits:
   requests_per_minute: 20

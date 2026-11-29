@@ -247,9 +247,19 @@ describe("providers command", () => {
       providersCommand().parseAsync(["node", "providers", "--json"]),
     );
     const body = JSON.parse(lines.join("\n")) as {
-      providers: Array<{ id: string; disabled: boolean }>;
+      providers: Array<{
+        id: string;
+        disabled: boolean;
+        description: string | null;
+        limits: { requests_per_minute?: number; requests_per_day?: number } | null;
+        caveats: string[];
+      }>;
     };
 
     expect(body.providers.find((provider) => provider.id === "groq")?.disabled).toBe(true);
+    const gemini = body.providers.find((provider) => provider.id === "gemini");
+    expect(gemini?.description).toContain("Gemini");
+    expect(gemini?.limits?.requests_per_minute).toBe(15);
+    expect(gemini?.caveats[0]).toContain("training");
   });
 });

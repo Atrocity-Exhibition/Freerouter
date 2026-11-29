@@ -1267,4 +1267,77 @@ describe("freerouter setup command", () => {
     expect(saved.auto_strategy).toBe("round-robin");
     expect(saved.route_strategies).toEqual({ coding: "context-optimized" });
   });
+
+  it("shows provider description, limits, caveats in Configure providers and tests that provider's models", async () => {
+    await writeConfig(createDefaultConfig());
+    await writeUserProvider({
+      id: "alpha",
+      name: "Alpha",
+      base_url: "https://alpha.example.com/v1",
+      api_style: "openai",
+      auth: { type: "bearer" },
+      models_endpoint: "/models",
+      free_rule: { type: "suffix", value: ":free" },
+      key_env: "ALPHA_API_KEY",
+      signup_url: "https://alpha.example.com/signup",
+      description: "Alpha free tier with strict rate limits.",
+      limits: {
+        requests_per_minute: 20,
+        requests_per_day: 200,
+        note: "1 req burst limit",
+      },
+      caveats: ["Requires email verification before chat requests work."],
+    });
+    await setStoredKey("alpha", "sk-alpha");
+
+    const db = openDatabase();
+    upsertModels(
+      db,
+      "alpha",
+      [
+        { id: "ok:free", contextLength: 8192, supportsTools: true },
+        { id: "bad:free", contextLength: 8192, supportsTools: true },
+      ],
+      "2026-11-27T00:00:00Z",
+    );
+    db.close();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      const content = body.model === "ok:free" ? "2" : "no";
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const { prompts, notes, selectOptionSnapshots } = createScriptedPrompts([
+      "providers",
+      "provider:alpha",
+      "test_models",
+      ["alpha/bad:free"],
+      "back",
+      "back",
+      "exit",
+    ]);
+
+    const result = await runSetupSession({ isTty: true, prompts });
+    expect(result).toEqual({ saved: true, cancelled: false });
+
+    const providersMenu = selectOptionSnapshots.find((s) => s.message === "Configure providers");
+    const alphaOption = providersMenu?.options.find((o) => o.value === "provider:alpha");
+    expect(alphaOption?.hint).toContain("20 RPM");
+    expect(alphaOption?.hint).toContain("200 RPD");
+    expect(alphaOption?.hint).toContain("caveats");
+
+    const detailNote = notes.find((n) => n.includes("Alpha free tier with strict rate limits."));
+    expect(detailNote).toContain("20 RPM");
+    expect(detailNote).toContain("200 RPD");
+    expect(detailNote).toContain("1 req burst limit");
+    expect(detailNote).toContain("Requires email verification");
+    expect(detailNote).toContain("https://alpha.example.com/signup");
+    expect(detailNote).toContain("ALPHA_API_KEY");
+
+    expect((await loadConfig()).disabled_models).toEqual(["alpha/bad:free"]);
+  });
 });

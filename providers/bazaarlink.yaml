@@ -9,3 +9,4 @@ models_endpoint: /models
 free_rule: { type: suffix, value: ":free" }
 key_env: BAZAARLINK_API_KEY
 signup_url: https://bazaarlink.ai/keys
+description: BazaarLink router with dedicated `:free` models.

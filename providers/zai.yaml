@@ -12,3 +12,6 @@ free_rule:
     - glm-4-flash
 key_env: ZAI_API_KEY
 signup_url: https://z.ai
+description: Z.ai / Zhipu AI free tier including `glm-4-flash`.
+limits:
+  note: glm-4-flash is $0/1M prompt and completion tokens

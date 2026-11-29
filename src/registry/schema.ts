@@ -23,11 +23,20 @@ export const providerSchema = z.object({
   free_rule: freeRuleSchema,
   key_env: z.string().min(1).optional(),
   signup_url: z.url().optional(),
+  description: z.string().min(1).optional(),
   limits: z
     .object({
+      requests_per_second: z.number().positive().optional(),
       requests_per_minute: z.number().int().positive().optional(),
       requests_per_day: z.number().int().positive().optional(),
+      tokens_per_day: z.number().int().positive().optional(),
+      note: z.string().min(1).optional(),
+      tight_daily_quota: z.boolean().optional(),
     })
+    .optional(),
+  caveats: z
+    .union([z.string().min(1), z.array(z.string().min(1)).min(1)])
+    .transform((value) => (typeof value === "string" ? [value] : value))
     .optional(),
   extra_headers: z.record(z.string(), z.string()).optional(),
 });

@@ -9,3 +9,10 @@ models_endpoint: /models
 free_rule: { type: suffix, value: ":free" }
 key_env: ELECTRONHUB_API_KEY
 signup_url: https://app.electronhub.ai/
+description: Electron Hub free tier (`:free` suffix) powered by daily Neutrinos.
+limits:
+  requests_per_day: 10
+  tight_daily_quota: true
+  note: 10 Neutrinos/day (1-2 per request), resets at 21:00 UTC
+caveats:
+  - Free models use daily Neutrinos instead of credits (10/day, costing 1-2 per request, reset at 21:00 UTC); no credit card required.

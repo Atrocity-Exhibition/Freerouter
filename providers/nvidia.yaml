@@ -16,5 +16,9 @@ free_rule:
     - mistralai/mistral-large-4-1t-a52b
 key_env: NVIDIA_API_KEY
 signup_url: https://build.nvidia.com
+description: NVIDIA NIM serverless inference on curated open models.
 limits:
   requests_per_minute: 40
+  note: 1,000 free trial credits on email signup (expandable to 5,000)
+caveats:
+  - Uses free trial credits granted on email signup (1,000 initial credits, expandable to 5,000).

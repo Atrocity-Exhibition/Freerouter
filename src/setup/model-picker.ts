@@ -4,6 +4,7 @@ import type { Readable, Writable } from "node:stream";
 export interface ModelPickerTestResult {
   model: string;
   ok: boolean;
+  skipped?: boolean;
   message: string;
   latencyMs?: number;
 }
@@ -11,11 +12,13 @@ export interface ModelPickerTestResult {
 export interface ModelPickerTestHooks {
   onProgress?: (completed: number, total: number, latest: ModelPickerTestResult) => void;
   signal?: AbortSignal;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface ModelPickerOptions {
   models: string[];
   disabled: string[];
+  tightQuotaProviders?: Set<string>;
   onTest: (models: string[], hooks?: ModelPickerTestHooks) => Promise<ModelPickerTestResult[]>;
   onChange?: (snapshot: { disabled: string[] }) => void | Promise<void>;
   input?: Readable & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown };
@@ -42,8 +45,10 @@ interface PickerState {
   results: Map<string, ModelPickerTestResult>;
   testing: boolean;
   testingAll: boolean;
+  testingScopeLabel?: string;
   testingProgress?: { completed: number; total: number; latest?: ModelPickerTestResult };
   confirmDisableFailed: string[] | null;
+  confirmIncludeTightQuota: { targets: string[]; tightProviders: string[] } | null;
   message?: string;
 }
 
@@ -71,6 +76,7 @@ export function createPickerState(options: ModelPickerOptions): PickerState {
     testing: false,
     testingAll: false,
     confirmDisableFailed: null,
+    confirmIncludeTightQuota: null,
   };
 }
 
@@ -150,7 +156,13 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
     }
     const result = state.results.get(model);
     if (result) {
-      tags.push(result.ok ? paint("32", "[ok]", color) : paint("31", "[fail]", color));
+      tags.push(
+        result.skipped
+          ? paint("33", "[skip]", color)
+          : result.ok
+            ? paint("32", "[ok]", color)
+            : paint("31", "[fail]", color),
+      );
     }
     const suffix = tags.length > 0 ? `  ${tags.join(" ")}` : "";
     const line = `${cursor} ${selected} ${model}${suffix}`;
@@ -171,12 +183,14 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
     if (state.testingAll) {
       const counts = progress ? ` (${progress.completed}/${progress.total})` : "";
       const latest = progress?.latest
-        ? ` — ${progress.latest.model}: ${progress.latest.ok ? "ok" : "fail"}`
+        ? ` — ${progress.latest.model}: ${
+            progress.latest.skipped ? "skip" : progress.latest.ok ? "ok" : "fail"
+          }`
         : "";
       lines.push(
         paint(
           "33",
-          `Testing all ${progress?.total ?? state.models.length} model(s) (this may take a while)...${counts}${latest}`,
+          `Testing ${state.testingScopeLabel ?? "all"} ${progress?.total ?? state.models.length} model(s) (this may take a while)...${counts}${latest}`,
           color,
         ),
       );
@@ -185,6 +199,15 @@ function render(state: PickerState, output: Writable, color: boolean, viewport: 
         progress && progress.total > 1 ? ` (${progress.completed}/${progress.total})` : "";
       lines.push(paint("33", `Testing models...${counts}`, color));
     }
+  } else if (state.confirmIncludeTightQuota !== null) {
+    lines.push(
+      paint(
+        "33",
+        state.message ??
+          `Include tight daily-quota provider(s) (${state.confirmIncludeTightQuota.tightProviders.join(", ")})? (y/n)`,
+        color,
+      ),
+    );
   } else if (state.confirmDisableFailed !== null) {
     lines.push(
       paint(
@@ -212,7 +235,12 @@ function summarizeResults(results: ModelPickerTestResult[]): string {
     return `${single.model}: ${single.message}`;
   }
   const passed = results.filter((result) => result.ok).length;
-  return `Tested ${results.length} model(s): ${passed} passed, ${results.length - passed} failed.`;
+  const skipped = results.filter((result) => result.skipped).length;
+  const failed = results.length - passed - skipped;
+  if (skipped > 0) {
+    return `Tested ${results.length} model(s): ${passed} passed, ${failed} failed, ${skipped} skipped.`;
+  }
+  return `Tested ${results.length} model(s): ${passed} passed, ${failed} failed.`;
 }
 
 export async function runModelPicker(options: ModelPickerOptions): Promise<ModelPickerResult> {
@@ -292,11 +320,11 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
     const failedEnabledModels = (results?: ModelPickerTestResult[]): string[] => {
       if (results) {
         return results
-          .filter((result) => !result.ok && !state.disabled.has(result.model))
+          .filter((result) => !result.ok && !result.skipped && !state.disabled.has(result.model))
           .map((result) => result.model);
       }
       return [...state.results.values()]
-        .filter((result) => !result.ok && !state.disabled.has(result.model))
+        .filter((result) => !result.ok && !result.skipped && !state.disabled.has(result.model))
         .map((result) => result.model);
     };
 
@@ -327,7 +355,7 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
       state.message = `${state.selected.size} model(s) selected.`;
     };
 
-    const runTests = async (targets: string[], all: boolean) => {
+    const runTests = async (targets: string[], all: boolean, scopeLabel = "all") => {
       if (targets.length === 0) {
         state.message = "No model selected.";
         render(state, output, color, viewport);
@@ -337,10 +365,12 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
       activeTestController = controller;
       state.testing = true;
       state.testingAll = all;
+      state.testingScopeLabel = scopeLabel;
       state.testingProgress = { completed: 0, total: targets.length };
       state.confirmDisableFailed = null;
+      state.confirmIncludeTightQuota = null;
       state.message = all
-        ? `Testing all ${targets.length} model(s) (this may take a while)...`
+        ? `Testing ${scopeLabel} ${targets.length} model(s) (this may take a while)...`
         : `Testing ${targets.length} model(s)...`;
       render(state, output, color, viewport);
       try {
@@ -365,10 +395,12 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
           if (newlyFailed.length > 0) {
             state.confirmDisableFailed = newlyFailed;
             state.message = `${summary} Disable ${newlyFailed.length} failed model(s)? (y/n)`;
-          } else if (results.some((result) => !result.ok)) {
+          } else if (results.some((result) => !result.ok && !result.skipped)) {
             state.message = `${summary} (failed models already disabled)`;
+          } else if (results.some((result) => result.skipped)) {
+            state.message = summary;
           } else {
-            state.message = `Tested all ${results.length} model(s): all passed.`;
+            state.message = `Tested ${scopeLabel} ${results.length} model(s): all passed.`;
           }
         } else if (newlyFailed.length > 0) {
           state.message = `${summary} Press f to disable ${newlyFailed.length} failed model(s).`;
@@ -385,6 +417,7 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         }
         state.testing = false;
         state.testingAll = false;
+        state.testingScopeLabel = undefined;
         state.testingProgress = undefined;
         if (!finished) {
           render(state, output, color, viewport);
@@ -401,6 +434,39 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
       if (state.testing) {
         if (key.name === "escape" || key.name === "q") {
           finish(false);
+        }
+        return;
+      }
+
+      if (state.confirmIncludeTightQuota !== null) {
+        const lower = str?.toLowerCase();
+        const pending = state.confirmIncludeTightQuota;
+        if (lower === "y" || key.name === "y") {
+          state.confirmIncludeTightQuota = null;
+          void runTests(pending.targets, true, state.testingScopeLabel ?? "all");
+          return;
+        }
+        if (lower === "n" || key.name === "n") {
+          state.confirmIncludeTightQuota = null;
+          const tightSet = new Set(pending.tightProviders);
+          const remaining = pending.targets.filter((model) => {
+            const slash = model.indexOf("/");
+            const providerId = slash > 0 ? model.slice(0, slash) : model;
+            return !tightSet.has(providerId);
+          });
+          if (remaining.length === 0) {
+            state.message = "Skipped tight daily-quota provider(s); no other models to test.";
+            render(state, output, color, viewport);
+            return;
+          }
+          void runTests(remaining, true, state.testingScopeLabel ?? "all");
+          return;
+        }
+        if (key.name === "escape" || key.name === "q") {
+          state.confirmIncludeTightQuota = null;
+          state.message = "Cancelled model test.";
+          render(state, output, color, viewport);
+          return;
         }
         return;
       }
@@ -518,9 +584,34 @@ export async function runModelPicker(options: ModelPickerOptions): Promise<Model
         case "t":
           void runTests(targetModels(state), false);
           return;
-        case "u":
-          void runTests([...state.models], true);
+        case "u": {
+          const isFiltered =
+            state.query.trim().length > 0 && state.filtered.length < state.models.length;
+          const targets = isFiltered ? [...state.filtered] : [...state.models];
+          const scopeLabel = isFiltered ? "shown" : "all";
+          const tightSet = options.tightQuotaProviders;
+          if (tightSet && tightSet.size > 0) {
+            const tightProviders: string[] = [];
+            const seenTight = new Set<string>();
+            for (const model of targets) {
+              const slash = model.indexOf("/");
+              const providerId = slash > 0 ? model.slice(0, slash) : model;
+              if (tightSet.has(providerId) && !seenTight.has(providerId)) {
+                seenTight.add(providerId);
+                tightProviders.push(providerId);
+              }
+            }
+            if (tightProviders.length > 0) {
+              state.testingScopeLabel = scopeLabel;
+              state.confirmIncludeTightQuota = { targets, tightProviders };
+              state.message = `Include tight daily-quota provider(s) (${tightProviders.join(", ")})? (y/n)`;
+              render(state, output, color, viewport);
+              return;
+            }
+          }
+          void runTests(targets, true, scopeLabel);
           return;
+        }
         case "f": {
           const targets = failedEnabledModels();
           if (targets.length === 0) {
